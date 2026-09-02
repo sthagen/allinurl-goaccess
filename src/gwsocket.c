@@ -40,10 +40,10 @@
 #include "commons.h"
 #include "error.h"
 #include "goaccess.h"
-#include "pdjson.h"
 #include "json.h"
 #include "settings.h"
 #include "websocket.h"
+#include "wsmessage.h"
 #include "wsauth.h"
 #include "xmalloc.h"
 
@@ -60,11 +60,13 @@ new_gwsreader (void) {
 
 /* Allocate memory for a new GWSWriter instance.
  *
- * On success, the newly allocated GWSWriter is returned. */
+ * On success, the newly allocated GWSWriter is returned.
+ * On failure, the process terminates. */
 GWSWriter *
 new_gwswriter (void) {
   GWSWriter *writer = xmalloc (sizeof (GWSWriter));
   memset (writer, 0, sizeof *writer);
+  writer->fd = -1;
 
   return writer;
 }
@@ -240,146 +242,89 @@ onopen (WSPipeOut *pipeout, WSClient *client) {
   return 0;
 }
 
-/* validate_token_message()
+/* Mark an authentication control message as failed and close its client. */
+#ifdef HAVE_LIBSSL
+static void
+reject_token_message (WSClient *client, const char *reason) {
+  LOG (("%s for client %d [%s]\n", reason, client->listener, client->remote_ip));
+  client->status = WS_ERR | WS_CLOSE;
+}
+#endif
+
+/* Validate a bounded token-control payload and update the client's JWT.
  *
- * Parses a JSON payload (assumed to be null-terminated) that should have
- * the form: {"action":"validate_token","token":"..."}
- * If the action is "validate_token", the token is verified using verify_jwt_token().
- * If verification is successful, the client's stored JWT is updated.
- *
- * Returns:
- *   1 if the message was a token validation message and authentication succeeded.
- *   0 if the message is not a token validation message.
- *  -1 if an error occurs (including validation failure).
- */
+ * On success, 1 is returned and the verified token replaces the stored JWT.
+ * On failure, -1 is returned and the client is marked for closure.
+ * For an unrelated client message, 0 is returned. */
 #ifdef HAVE_LIBSSL
 static int
-validate_token_message (const char *payload, WSClient *client) {
-  json_stream json;
-  enum json_type t = JSON_ERROR;
-  size_t len = 0, level = 0;
-  enum json_type ctx = JSON_ERROR;
-  char *curr_key = NULL;
-  char *action = NULL;
-  char *token = NULL;
+validate_token_message (const char *payload, size_t payloadsz, WSClient *client) {
+  WSTokenMessage message = { 0 };
+  WSTokenParseResult parsed = WS_TOKEN_PARSE_ERROR;
+  char *new_token = NULL;
+  time_t auth_expiry = 0;
 
-  json_open_string (&json, payload);
-  json_set_streaming (&json, false);
+  parsed = ws_parse_token_message (payload, payloadsz, &message);
 
-  /* Expect a JSON object */
-  t = json_next (&json);
-  if (t != JSON_OBJECT) {
-    json_close (&json);
+  if (parsed == WS_TOKEN_PARSE_ERROR) {
+    reject_token_message (client, "Malformed WebSocket control message");
+    ws_free_token_message (&message);
     return -1;
   }
 
-  /* Iterate over the JSON tokens */
-  while ((t = json_next (&json)) != JSON_DONE && t != JSON_ERROR) {
-    ctx = json_get_context (&json, &level);
-    /* When (level % 2) != 0 and not in an array, the token is a key */
-    if ((level % 2) != 0 && ctx != JSON_ARRAY) {
-      if (curr_key)
-        free (curr_key);
-      curr_key = xstrdup (json_get_string (&json, &len));
-    } else {
-      /* Otherwise, token is a value for the last encountered key */
-      if (curr_key) {
-        char *val = xstrdup (json_get_string (&json, &len));
-        if (strcmp (curr_key, "action") == 0) {
-          action = val;
-        } else if (strcmp (curr_key, "token") == 0) {
-          token = val;
-        } else {
-          free (val);
-        }
-        free (curr_key);
-        curr_key = NULL;
-      }
-    }
-  }
-  if (curr_key)
-    free (curr_key);
-  json_close (&json);
-
-  /* If action is not "validate_token", then this message is not for token validation */
-  if (!action || strcmp (action, "validate_token") != 0) {
-    if (action)
-      free (action);
-    if (token)
-      free (token);
+  if (parsed == WS_TOKEN_PARSE_OTHER) {
+    ws_free_token_message (&message);
     return 0;
   }
 
-  /* For token validation, the token must exist */
-  if (!token) {
-    LOG (("Missing token in validate_token message from client %d [%s]\n", client->listener,
-          client->remote_ip));
-    free (action);
+  if (!message.is_validation) {
+    ws_free_token_message (&message);
+    return 0;
+  }
+
+  if (!message.is_valid) {
+    reject_token_message (client, "Invalid validate_token message");
+    ws_free_token_message (&message);
     return -1;
   }
 
-  /* Verify the token using the configured secret */
-  if (conf.ws_auth_secret && verify_jwt_token (token, conf.ws_auth_secret) != 1) {
-    LOG (("Authentication failed for client %d [%s]\n", client->listener, client->remote_ip));
-    free (action);
-    free (token);
-    client->status = WS_ERR | WS_CLOSE;
+  if (conf.ws_auth_secret == NULL ||
+      verify_jwt_token (message.token, conf.ws_auth_secret, &auth_expiry) != 1) {
+    reject_token_message (client, "Authentication failed");
+    ws_free_token_message (&message);
     return -1;
   }
 
-  /* Authentication succeeded: update client's stored token */
+  new_token = xstrdup (message.token);
   if (client->headers->jwt)
     free (client->headers->jwt);
 
-  client->headers->jwt = strdup (token);
+  client->headers->jwt = new_token;
+  client->auth_expiry = auth_expiry;
   LOG (("Token validated and updated for client %d [%s]\n", client->listener, client->remote_ip));
 
-  free (action);
-  free (token);
+  ws_free_token_message (&message);
   return 1;
 }
 #endif
 
-/* onmessage()
+/* Handle an incoming WebSocket message that may update authentication.
  *
- * Entry point for incoming messages. This function first checks if the message
- * is a text message and ensures that the payload is null-terminated (so JSON
- * parsing will work correctly). It then delegates token validation to
- * validate_token_message(). In the future, onmessage() may handle other message
- * types.
- */
+ * On success, 1 is returned when the client authenticated.
+ * On failure, -1 is returned.
+ * For an unrelated or empty message, 0 is returned. */
 #ifdef HAVE_LIBSSL
 static int
 onmessage (GO_UNUSED WSPipeOut *pipeout, WSClient *client) {
-  int ret = 1;
-  char *payload = client->message->payload;
-  int allocated = 0;
+  WSMessage *message = client->message;
 
-  /* If this is a text message, ensure the payload is null-terminated.
-   * Binary frames should not be modified.
-   */
-  if (client->message->opcode == WS_OPCODE_TEXT) {
-    if (memchr (payload, '\0', client->message->payloadsz) == NULL) {
-      char *tmp = malloc (client->message->payloadsz + 1);
-      if (!tmp) {
-        LOG (("Memory allocation error for client %d [%s]\n", client->listener, client->remote_ip));
-        return -1;
-      }
-      memcpy (tmp, payload, client->message->payloadsz);
-      tmp[client->message->payloadsz] = '\0';
-      payload = tmp;
-      allocated = 1;
-    }
-  }
+  if (message->opcode != WS_OPCODE_TEXT)
+    return 0;
 
-  /* Delegate processing to validate_token_message().
-   * In the future, you can add additional branches for other message types.
-   */
-  ret = validate_token_message (payload, client);
+  if (message->payload == NULL || message->payloadsz <= 0)
+    return 0;
 
-  if (allocated)
-    free (payload);
-  return ret;
+  return validate_token_message (message->payload, (size_t) message->payloadsz, client);
 }
 #endif
 
@@ -439,10 +384,9 @@ void
 stop_ws_server (GWSWriter *gwswriter, GWSReader *gwsreader) {
   pthread_t writer, reader;
   WSServer *server = NULL;
+  int ret = 0;
 
   if (!gwsreader || !gwswriter)
-    return;
-  if (!(server = gwswriter->server))
     return;
 
   pthread_mutex_lock (&gwsreader->mutex);
@@ -450,39 +394,44 @@ stop_ws_server (GWSWriter *gwswriter, GWSReader *gwsreader) {
     LOG (("Unable to write to self pipe on pipeout.\n"));
   pthread_mutex_unlock (&gwsreader->mutex);
 
-  /* if it fails to write, force stop */
   pthread_mutex_lock (&gwswriter->mutex);
-  if ((write (server->self_pipe[1], "x", 1)) == -1 && errno != EAGAIN)
-    ws_stop (server);
+  server = gwswriter->server;
+  if (server && (write (server->self_pipe[1], "x", 1)) == -1 && errno != EAGAIN)
+    LOG (("Unable to write to WebSocket server self pipe.\n"));
   pthread_mutex_unlock (&gwswriter->mutex);
 
   reader = gwsreader->thread;
-  if (pthread_join (reader, NULL) != 0)
-    LOG (("Unable to join thread gwsreader: %s\n", strerror (errno)));
+  if ((ret = pthread_join (reader, NULL)) != 0)
+    LOG (("Unable to join thread gwsreader: %s\n", strerror (ret)));
 
   writer = gwswriter->thread;
-  if (pthread_join (writer, NULL) != 0)
-    LOG (("Unable to join thread gwswriter: %s\n", strerror (errno)));
+  if ((ret = pthread_join (writer, NULL)) != 0)
+    LOG (("Unable to join thread gwswriter: %s\n", strerror (ret)));
+
+  if (gwswriter->fd != -1) {
+    close (gwswriter->fd);
+    gwswriter->fd = -1;
+  }
 }
 
-/* Start the WebSocket server and initialize default options. */
-static void
+/* Run the WebSocket server until the controlling thread requests completion.
+ *
+ * On success, NULL is returned.
+ * On failure, NULL is returned. */
+static void *
 start_server (void *ptr_data) {
   GWSWriter *writer = (GWSWriter *) ptr_data;
+  WSServer *server = writer->server;
 
-  writer->server->onopen = onopen;
-#ifdef HAVE_LIBSSL
-  writer->server->onmessage = onmessage;
-#endif
+  ws_start (server);
+  fprintf (stderr, "Stopping WebSocket server...\n");
 
   pthread_mutex_lock (&writer->mutex);
-  set_self_pipe (writer->server->self_pipe);
+  writer->server = NULL;
+  ws_stop (server);
   pthread_mutex_unlock (&writer->mutex);
 
-  /* poll(2) will block in here */
-  ws_start (writer->server);
-  fprintf (stderr, "Stopping WebSocket server...\n");
-  ws_stop (writer->server);
+  return NULL;
 }
 
 /* Read and set the WebSocket config options. */
@@ -513,11 +462,15 @@ set_ws_opts (void) {
 #endif
 }
 
-/* Setup and start the WebSocket threads. */
+/* Set up and start the WebSocket threads.
+ *
+ * On success, 0 is returned.
+ * On failure, this function does not return. */
 int
 setup_ws_server (GWSWriter *gwswriter, GWSReader *gwsreader) {
-  int id;
-  pthread_t *thread;
+  WSServer *server = NULL;
+  pthread_t *thread = NULL;
+  int id = 0;
 
   if (pthread_mutex_init (&gwswriter->mutex, NULL))
     FATAL ("Failed init gwswriter mutex");
@@ -531,13 +484,23 @@ setup_ws_server (GWSWriter *gwswriter, GWSReader *gwsreader) {
   if ((gwswriter->server = ws_init ("0.0.0.0", "7890", set_ws_opts)) == NULL)
     FATAL ("Failed init websocket");
 
-  id = pthread_create (&(*thread), NULL, (void *) &start_server, gwswriter);
+  server = gwswriter->server;
+  server->onopen = onopen;
+#ifdef HAVE_LIBSSL
+  if (conf.ws_auth_secret)
+    server->onmessage = onmessage;
+#endif
+
+  set_self_pipe (server->self_pipe);
+  set_self_pipe (gwsreader->self_pipe);
+
+  id = pthread_create (&(*thread), NULL, start_server, gwswriter);
   if (id)
     FATAL ("Return code from pthread_create(): %d", id);
 
   /* read WS data thread */
   thread = &gwsreader->thread;
-  id = pthread_create (&(*thread), NULL, (void *) &read_client, gwsreader);
+  id = pthread_create (&(*thread), NULL, read_client, gwsreader);
   if (id)
     FATAL ("Return code from pthread_create(): %d", id);
 

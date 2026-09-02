@@ -50,6 +50,7 @@
 #define ERR_SPEC_LINE_INV          0x4
 #define ERR_LOG_NOT_FOUND          0x5
 #define ERR_LOG_REALLOC_FAILURE    0x6
+#define ERR_SPEC_VHOST_PORT        0x7
 
 
 #include <stdio.h>
@@ -59,6 +60,7 @@
 #include "commons.h"
 #include "gslist.h"
 #include "fileio.h"
+#include "utm.h"
 
 typedef struct GLogProp_ {
   char *filename;               /* filename including path */
@@ -78,7 +80,6 @@ typedef struct GLogItem_ {
   char *asn;
   char *date;
   char *host;
-  char *keyphrase;
   char *method;
   char *os;
   char *os_type;
@@ -93,14 +94,19 @@ typedef struct GLogItem_ {
   char *vhost;
   char *userid;
   char *cache_status;
+  char *utm_path;
+
+  GUTM utm;
 
   char site[REF_SITE_LEN + 1];
 
   uint64_t resp_size;
   uint64_t serve_time;
 
+  uint32_t asn_number;
   uint32_t numdate;
   uint32_t agent_hash;
+  int asn_resolved;             /* 0: not run, 1: not found, 2: found. */
   int ignorelevel;
   int type_ip;
   int is_404;
@@ -114,6 +120,8 @@ typedef struct GLogItem_ {
   char *tls_type;
   char *tls_cypher;
   char *tls_type_cypher;
+  char *tls_type_cypher_group;
+  char *tls_group;
 
   char *errstr;
   struct tm dt;

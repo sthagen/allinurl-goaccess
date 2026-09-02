@@ -72,6 +72,18 @@
 #include "websocket.h"
 #include "xmalloc.h"
 
+/* Conventional marker emitted when an optional log field has no value. */
+#define MISSING_LOG_VALUE "-"
+
+/* TLS wire-protocol version codes emitted by Caddy's JSON access logger. */
+enum GTLSVersionCode {
+  TLS_VERSION_SSL3 = 0x0300,
+  TLS_VERSION_1_0 = 0x0301,
+  TLS_VERSION_1_1 = 0x0302,
+  TLS_VERSION_1_2 = 0x0303,
+  TLS_VERSION_1_3 = 0x0304,
+};
+
 /* Allocate memory for a new GRawData instance.
  *
  * On success, the newly allocated GRawData is returned . */
@@ -134,7 +146,7 @@ set_glog (Logs *logs, const char *filename) {
   int newlen = 0;
   char const *err;
   char *fvh = NULL, *fn = NULL, *temp_path = NULL;
-  char resolved[PATH_MAX] = {0};
+  char resolved[PATH_MAX] = { 0 };
   const char *final_path = NULL;
 
   if (logs->size - 1 < logs->idx) {
@@ -278,7 +290,6 @@ init_log_item (GLog *glog) {
   logitem->date = NULL;
   logitem->errstr = NULL;
   logitem->host = NULL;
-  logitem->keyphrase = NULL;
   logitem->method = NULL;
   logitem->os = NULL;
   logitem->os_type = NULL;
@@ -296,12 +307,15 @@ init_log_item (GLog *glog) {
   logitem->vhost = NULL;
   logitem->userid = NULL;
   logitem->cache_status = NULL;
+  logitem->utm_path = NULL;
 
   /* UMS */
   logitem->mime_type = NULL;
   logitem->tls_type = NULL;
   logitem->tls_cypher = NULL;
   logitem->tls_type_cypher = NULL;
+  logitem->tls_type_cypher_group = NULL;
+  logitem->tls_group = NULL;
 
   memset (logitem->site, 0, sizeof (logitem->site));
   logitem->dt = glog->start_time;
@@ -335,8 +349,6 @@ free_glog (GLogItem *logitem) {
     free (logitem->errstr);
   if (logitem->host != NULL)
     free (logitem->host);
-  if (logitem->keyphrase != NULL)
-    free (logitem->keyphrase);
   if (logitem->method != NULL)
     free (logitem->method);
   if (logitem->os != NULL)
@@ -361,6 +373,10 @@ free_glog (GLogItem *logitem) {
     free (logitem->cache_status);
   if (logitem->vhost != NULL)
     free (logitem->vhost);
+  if (logitem->utm_path != NULL)
+    free (logitem->utm_path);
+
+  free_utm (&logitem->utm);
 
   if (logitem->mime_type != NULL)
     free (logitem->mime_type);
@@ -370,6 +386,10 @@ free_glog (GLogItem *logitem) {
     free (logitem->tls_cypher);
   if (logitem->tls_type_cypher != NULL)
     free (logitem->tls_type_cypher);
+  if (logitem->tls_type_cypher_group != NULL)
+    free (logitem->tls_type_cypher_group);
+  if (logitem->tls_group != NULL)
+    free (logitem->tls_group);
 
   free (logitem);
 }
@@ -393,62 +413,6 @@ decode_url (char *url) {
   strip_newlines (out);
 
   return trim_str (out);
-}
-
-/* Process keyphrases from Google search, cache, and translate.
- * Note that the referer hasn't been decoded at the entry point
- * since there could be '&' within the search query.
- *
- * On error, 1 is returned.
- * On success, the extracted keyphrase is assigned and 0 is returned. */
-static int
-extract_keyphrase (char *ref, char **keyphrase) {
-  char *r, *ptr, *pch, *referer;
-  int encoded = 0;
-
-  if (!(strstr (ref, "http://www.google.")) &&
-      !(strstr (ref, "http://webcache.googleusercontent.com/")) &&
-      !(strstr (ref, "http://translate.googleusercontent.com/")) &&
-      !(strstr (ref, "https://www.google.")) &&
-      !(strstr (ref, "https://webcache.googleusercontent.com/")) &&
-      !(strstr (ref, "https://translate.googleusercontent.com/")))
-    return 1;
-
-  /* webcache.googleusercontent */
-  if ((r = strstr (ref, "/+&")) != NULL)
-    return 1;
-  /* webcache.googleusercontent */
-  else if ((r = strstr (ref, "/+")) != NULL)
-    r += 2;
-  /* webcache.googleusercontent */
-  else if ((r = strstr (ref, "q=cache:")) != NULL) {
-    pch = strchr (r, '+');
-    if (pch)
-      r += pch - r + 1;
-  }
-  /* www.google.* or translate.googleusercontent */
-  else if ((r = strstr (ref, "&q=")) != NULL || (r = strstr (ref, "?q=")) != NULL)
-    r += 3;
-  else if ((r = strstr (ref, "%26q%3D")) != NULL || (r = strstr (ref, "%3Fq%3D")) != NULL)
-    encoded = 1, r += 7;
-  else
-    return 1;
-
-  if (!encoded && (ptr = strchr (r, '&')) != NULL)
-    *ptr = '\0';
-  else if (encoded && (ptr = strstr (r, "%26")) != NULL)
-    *ptr = '\0';
-
-  referer = decode_url (r);
-  if (referer == NULL || *referer == '\0') {
-    free (referer);
-    return 1;
-  }
-
-  referer = char_replace (referer, '+', ' ');
-  *keyphrase = trim_str (referer);
-
-  return 0;
 }
 
 /* Parse a URI and extracts the *host* part from it
@@ -624,7 +588,41 @@ parse_req (char *line, char **method, char **protocol) {
   return dreq;
 }
 
+/* Map a numeric TLS wire-protocol version to its display name.
+ *
+ * On success, a pointer to the static display name is returned.
+ * On failure, NULL is returned. */
+static const char *
+get_numeric_tls_version (const char *token) {
+  char *end = NULL;
+  unsigned long version = 0;
+
+  errno = 0;
+  version = strtoul (token, &end, 10);
+  if (token == end || *end != '\0' || errno == ERANGE)
+    return NULL;
+
+  switch (version) {
+  case TLS_VERSION_SSL3:
+    return "SSLv3";
+  case TLS_VERSION_1_0:
+    return "TLSv1";
+  case TLS_VERSION_1_1:
+    return "TLSv1.1";
+  case TLS_VERSION_1_2:
+    return "TLSv1.2";
+  case TLS_VERSION_1_3:
+    return "TLSv1.3";
+  default:
+    return NULL;
+  }
+}
+
 #if defined(HAVE_LIBSSL) && defined(HAVE_CIPHER_STD_NAME)
+/* Resolve a numeric TLS cipher and consume the supplied token.
+ *
+ * On success, the resolved cipher is assigned and 0 is returned.
+ * On failure, 1 is returned. */
 static int
 extract_tls_version_cipher (char *tkn, char **cipher, char **tls_version) {
   SSL_CTX *ctx = NULL;
@@ -666,7 +664,8 @@ extract_tls_version_cipher (char *tkn, char **cipher, char **tls_version) {
     goto fail;
   }
   *cipher = xstrdup (sn);
-  *tls_version = xstrdup (SSL_CIPHER_get_version (c));
+  if (!*tls_version)
+    *tls_version = xstrdup (SSL_CIPHER_get_version (c));
 
   free (tkn);
   SSL_free (ssl);
@@ -744,6 +743,35 @@ parse_string (const char **str, const char *delims, int cnt) {
   } while (*pch++);
 
   return NULL;
+}
+
+/* Parse a virtual host without crossing its whitespace-delimited field.
+ *
+ * On success, the allocated virtual host is returned.
+ * On failure, NULL is returned. */
+static char *
+parse_vhost (const char **str, const char *end) {
+  const char *field_end = NULL, *separator = NULL;
+
+  if (*end != ':')
+    return parse_string (str, end, 1);
+
+  field_end = strpbrk (*str, " \t");
+  if (field_end == NULL)
+    field_end = *str + strlen (*str);
+
+  if (**str == '[') {
+    separator = memchr (*str, ']', field_end - *str);
+    if (separator == NULL || separator + 1 >= field_end || separator[1] != ':')
+      return NULL;
+    separator++;
+  } else {
+    separator = memchr (*str, ':', field_end - *str);
+    if (separator == NULL || separator == *str)
+      return NULL;
+  }
+
+  return parsed_string (separator, str, 1);
 }
 
 char *
@@ -843,6 +871,11 @@ spec_err (GLogItem *logitem, int code, const char spec, const char *tkn) {
     fmt = "Incompatible format due to early parsed line ending '\\0'.";
     err = xmalloc (snprintf (NULL, 0, fmt, (tkn ? tkn : "-")) + 1);
     sprintf (err, fmt, (tkn ? tkn : "-"));
+    break;
+  case ERR_SPEC_VHOST_PORT:
+    fmt = "Virtual host for '%%%c' is missing the required colon-delimited port.";
+    err = xmalloc (snprintf (NULL, 0, fmt, spec) + 1);
+    sprintf (err, fmt, spec);
     break;
   }
   logitem->errstr = err;
@@ -976,14 +1009,13 @@ normalize_mime_type (const char *mime, char *out, size_t out_size) {
 static int
 parse_specifier (GLogItem *logitem, const char **str, const char *p, const char *end) {
   struct tm tm;
-  const char *dfmt = conf.date_format;
-  const char *tfmt = conf.time_format;
-  const char *pch = NULL;
+  const char *dfmt = conf.date_format, *tfmt = conf.time_format;
+  const char *pch = NULL, *tls_version = NULL;
   char norm_mime[MAX_MIME_OUT] = { 0 };
 
   char *sEnd = NULL, *bEnd = NULL, *tkn = NULL;
   double serve_secs = 0.0;
-  uint64_t bandw = 0, serve_time = 0;
+  uint64_t bandw = 0, port = 0, serve_time = 0;
   int dspc = 0, fmtspcs = 0;
 
   errno = 0;
@@ -1056,10 +1088,34 @@ parse_specifier (GLogItem *logitem, const char **str, const char *p, const char 
   case 'v':
     if (logitem->vhost)
       return handle_default_case_token (str, p);
-    tkn = parse_string (&(*str), end, 1);
+    tkn = parse_vhost (&(*str), end);
+    if (tkn == NULL && *end == ':')
+      return spec_err (logitem, ERR_SPEC_VHOST_PORT, *p, NULL);
     if (tkn == NULL)
       return spec_err (logitem, ERR_SPEC_TOKN_NUL, *p, NULL);
     logitem->vhost = tkn;
+    break;
+  case 'p':
+    if (!(tkn = parse_string (&(*str), end, 1)))
+      return spec_err (logitem, ERR_SPEC_TOKN_NUL, *p, NULL);
+
+    for (bEnd = tkn; *bEnd != '\0'; bEnd++) {
+      if (!isdigit ((unsigned char) *bEnd)) {
+        spec_err (logitem, ERR_SPEC_TOKN_INV, *p, tkn);
+        free (tkn);
+        return 1;
+      }
+    }
+
+    errno = 0;
+    port = strtoull (tkn, &bEnd, 10);
+    if (tkn == bEnd || *bEnd != '\0' || errno == ERANGE || port > UINT16_MAX) {
+      spec_err (logitem, ERR_SPEC_TOKN_INV, *p, tkn);
+      free (tkn);
+      return 1;
+    }
+
+    free (tkn);
     break;
     /* remote user */
   case 'e':
@@ -1134,6 +1190,7 @@ parse_specifier (GLogItem *logitem, const char **str, const char *p, const char 
       return spec_err (logitem, ERR_SPEC_TOKN_NUL, *p, NULL);
     }
 
+    extract_utm (tkn, UTM_INPUT_URI, &logitem->utm);
     if ((logitem->req = decode_url (tkn)) == NULL) {
       spec_err (logitem, ERR_SPEC_TOKN_INV, *p, tkn);
       free (tkn);
@@ -1146,11 +1203,12 @@ parse_specifier (GLogItem *logitem, const char **str, const char *p, const char 
     if (logitem->qstr)
       return handle_default_case_token (str, p);
     tkn = parse_string (&(*str), end, 1);
-    if (tkn == NULL || *tkn == '\0') {
+    if (tkn == NULL || *tkn == '\0' || !strcmp (tkn, MISSING_LOG_VALUE)) {
       free (tkn);
       return 0;
     }
 
+    extract_utm (tkn, UTM_INPUT_QUERY, &logitem->utm);
     if ((logitem->qstr = decode_url (tkn)) == NULL) {
       spec_err (logitem, ERR_SPEC_TOKN_INV, *p, tkn);
       free (tkn);
@@ -1182,6 +1240,7 @@ parse_specifier (GLogItem *logitem, const char **str, const char *p, const char 
     if (!(tkn = parse_string (&(*str), end, 1)))
       return spec_err (logitem, ERR_SPEC_TOKN_NUL, *p, NULL);
 
+    extract_utm (tkn, UTM_INPUT_URI, &logitem->utm);
     logitem->req = parse_req (tkn, &logitem->method, &logitem->protocol);
     free (tkn);
     break;
@@ -1231,7 +1290,6 @@ parse_specifier (GLogItem *logitem, const char **str, const char *p, const char 
       tkn = alloc_string ("-");
     }
     if (strcmp (tkn, "-") != 0) {
-      extract_keyphrase (tkn, &logitem->keyphrase);
       extract_referer_site (tkn, logitem->site);
 
       /* hide referrers from report */
@@ -1364,6 +1422,20 @@ parse_specifier (GLogItem *logitem, const char **str, const char *p, const char 
     }
     free (tkn);
     break;
+    /* TLS key exchange group, e.g., "X25519MLKEM768". */
+  case 'g':
+    if (logitem->tls_group)
+      return handle_default_case_token (str, p);
+    tkn = parse_string (&(*str), end, 1);
+    if (tkn == NULL)
+      return spec_err (logitem, ERR_SPEC_TOKN_NUL, *p, NULL);
+    if (*tkn == '\0' || !strcmp (tkn, MISSING_LOG_VALUE)) {
+      free (tkn);
+      break;
+    }
+    logitem->tls_group = tkn;
+    break;
+
     /* UMS: Krypto (TLS) "ECDHE-RSA-AES128-GCM-SHA256" */
   case 'k':
     /* error to set this twice */
@@ -1395,6 +1467,10 @@ parse_specifier (GLogItem *logitem, const char **str, const char *p, const char 
     if (!(tkn = parse_string (&(*str), end, 1)))
       return spec_err (logitem, ERR_SPEC_TOKN_NUL, *p, NULL);
 
+    if ((tls_version = get_numeric_tls_version (tkn))) {
+      free (tkn);
+      tkn = xstrdup (tls_version);
+    }
     logitem->tls_type = tkn;
     break;
 
@@ -1717,16 +1793,20 @@ verify_missing_fields (GLogItem *logitem) {
 /* Determine if the request is from a robot or spider and check if we
  * need to ignore or show crawlers only.
  *
- * If the request line is not ignored, 0 is returned.
- * If the request line is ignored, 1 is returned. */
+ * On success (the request should be kept), 1 is returned.
+ * On failure (the request should be ignored), 0 is returned. */
 static int
-handle_crawler (const char *agent) {
+handle_crawler (const GLogItem *logitem) {
   int bot = 0;
 
   if (!conf.ignore_crawlers && !conf.crawlers_only)
     return 1;
 
-  bot = is_crawler (agent);
+  if (!logitem->browser_type && !logitem->os_type)
+    bot = is_crawler (logitem->agent);
+  else
+    bot = is_crawler_type (logitem->browser_type) || is_crawler_type (logitem->os_type);
+
   return (conf.ignore_crawlers && bot) || (conf.crawlers_only && !bot) ? 0 : 1;
 }
 
@@ -1793,7 +1873,11 @@ static int
 ignore_line (GLogItem *logitem) {
   if (excluded_ip (logitem) == 0)
     return IGNORE_LEVEL_PANEL;
-  if (handle_crawler (logitem->agent) == 0)
+#ifdef HAVE_LIBMAXMINDDB
+  if (excluded_asn (logitem) == 0)
+    return IGNORE_LEVEL_PANEL;
+#endif
+  if (handle_crawler (logitem) == 0)
     return IGNORE_LEVEL_PANEL;
   if (ignore_referer (logitem->ref))
     return IGNORE_LEVEL_PANEL;

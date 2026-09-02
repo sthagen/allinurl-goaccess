@@ -41,12 +41,37 @@
 #include "util.h"
 #include "xmalloc.h"
 
+#define BROWSER_TYPE_FEDIVERSE "Fediverse"
+
 /* ###NOTE: The size of the list is proportional to the run time,
  * which makes this pretty slow */
 
 static char ***browsers_hash = NULL;
 
 static const char *const browsers[][2] = {
+  /* Fediverse: known ActivityPub server user agents. */
+  {"PixelFedBot", BROWSER_TYPE_FEDIVERSE},
+  {"ActivityRelay", BROWSER_TYPE_FEDIVERSE},
+  {"ActivityPub", BROWSER_TYPE_FEDIVERSE},
+  {"Akkoma", BROWSER_TYPE_FEDIVERSE},
+  {"BookWyrm", BROWSER_TYPE_FEDIVERSE},
+  {"Friendica", BROWSER_TYPE_FEDIVERSE},
+  {"gotosocial", BROWSER_TYPE_FEDIVERSE},
+  {"HomeTown", BROWSER_TYPE_FEDIVERSE},
+  {"Lemmy", BROWSER_TYPE_FEDIVERSE},
+  {"Mastodon", BROWSER_TYPE_FEDIVERSE},
+  {"Misskey", BROWSER_TYPE_FEDIVERSE},
+  {"PeerTube", BROWSER_TYPE_FEDIVERSE},
+  {"Pixelfed", BROWSER_TYPE_FEDIVERSE},
+  {"Pleroma", BROWSER_TYPE_FEDIVERSE},
+  {"WriteFreely", BROWSER_TYPE_FEDIVERSE},
+
+  /* Specific signatures must precede the broader fallback tokens below. */
+  {"Apache-HttpClient", "HTTP Library"},
+  {"Java-http-client", "HTTP Library"},
+  {"node-fetch", "HTTP Library"},
+  {"GoogleHC", "Uptime"},
+
   /* Game Systems: place game console browsers here */
   {"Xbox One", "Game Systems"},
   {"Xbox", "Game Systems"},
@@ -165,8 +190,6 @@ static const char *const browsers[][2] = {
   {"WordPress.com Reader", "Feeds"},
   {"YandexBlogs", "Feeds"},
   {"Brainstorm", "Feeds"},
-  {"Mastodon", "Feeds"},
-  {"Pleroma", "Feeds"},
   {"Akregator", "Feeds"},
   {"Apple-PubSub", "Feeds"},
   {"BTWebClient", "Feeds"},
@@ -182,7 +205,34 @@ static const char *const browsers[][2] = {
   {"Tiny Tiny RSS", "Feeds"},
   {"Winds", "Feeds"},
 
+  /* AI Crawlers: self-identifying training, search and assistant agents. */
+  {"Google-CloudVertexBot", BROWSER_TYPE_AI_CRAWLERS},
+  {"Cloudflare-AI-Search", BROWSER_TYPE_AI_CRAWLERS},
+  {"Claude-SearchBot", BROWSER_TYPE_AI_CRAWLERS},
+  {"meta-externalfetcher", BROWSER_TYPE_AI_CRAWLERS},
+  {"meta-externalagent", BROWSER_TYPE_AI_CRAWLERS},
+  {"meta-webindexer", BROWSER_TYPE_AI_CRAWLERS},
+  {"MistralAI-User", BROWSER_TYPE_AI_CRAWLERS},
+  {"OAI-SearchBot", BROWSER_TYPE_AI_CRAWLERS},
+  {"Perplexity-User", BROWSER_TYPE_AI_CRAWLERS},
+  {"PerplexityBot", BROWSER_TYPE_AI_CRAWLERS},
+  {"ChatGPT-User", BROWSER_TYPE_AI_CRAWLERS},
+  {"DuckAssistBot", BROWSER_TYPE_AI_CRAWLERS},
+  {"FacebookBot", BROWSER_TYPE_AI_CRAWLERS},
+  {"Claude-User", BROWSER_TYPE_AI_CRAWLERS},
+  {"ClaudeBot", BROWSER_TYPE_AI_CRAWLERS},
+  {"Bytespider", BROWSER_TYPE_AI_CRAWLERS},
+  {"ZipchatBot", BROWSER_TYPE_AI_CRAWLERS},
+  {"slopsearch", BROWSER_TYPE_AI_CRAWLERS},
+  {"bigsur.ai", BROWSER_TYPE_AI_CRAWLERS},
+  {"Cotoyogi", BROWSER_TYPE_AI_CRAWLERS},
+  {"Anomura", BROWSER_TYPE_AI_CRAWLERS},
+  {"AI2Bot", BROWSER_TYPE_AI_CRAWLERS},
+  {"YouBot", BROWSER_TYPE_AI_CRAWLERS},
+  {"GPTBot", BROWSER_TYPE_AI_CRAWLERS},
+
   /* Crawlers: all bot and crawler user agents grouped together */
+  {"OAI-AdsBot", "Crawlers"},
   {"AdsBot", "Crawlers"},
   {"AdsBot-Google", "Crawlers"},
   {"APIs-Google", "Crawlers"},
@@ -194,8 +244,9 @@ static const char *const browsers[][2] = {
   {"Google-Read-Aloud", "Crawlers"},
   {"Google", "Crawlers"},
   {"WhatsApp", "Crawlers"},
-  {"AppleBot", "Crawlers"},
   {"Applebot-Extended", "Crawlers"},
+  {"Applebot", "Crawlers"},
+  {"AppleBot", "Crawlers"}, /* Retain compatibility with the legacy spelling. */
   {"facebookexternalhit", "Crawlers"},
   {"Facebot", "Crawlers"},
   {"Twitter", "Crawlers"},
@@ -210,7 +261,6 @@ static const char *const browsers[][2] = {
   {"netEstate", "Crawlers"},
   {"PiplBot", "Crawlers"},
   {"Baidu", "Crawlers"},
-  {"Mastodon", "Crawlers"},
   {"IstellaBot", "Crawlers"},
   {"heritrix", "Crawlers"},
   {"PagesInventory", "Crawlers"},
@@ -219,8 +269,6 @@ static const char *const browsers[][2] = {
   {"yacybot", "Crawlers"},
   {"PycURL", "Crawlers"},
   {"PHP", "Crawlers"},
-  {"ClaudeBot", "Crawlers"},
-  {"Claude-User", "Crawlers"},
   {"AndroidDownloadManager", "Crawlers"},
   {"Embedly", "Crawlers"},
   {"ruby", "Crawlers"},
@@ -253,7 +301,6 @@ static const char *const browsers[][2] = {
   {"WinHttp_WINHTTPREQUEST5", "Crawlers"},
   {"NetSystemsResearch", "Crawlers"},
   {"Nextcloud Server Crawler", "Crawlers"},
-  {"CFNetwork", "Crawlers"},
   {"GoScraper", "Crawlers"},
   {"Googlebot-Image", "Crawlers"},
   {"ZmEu", "Crawlers"},
@@ -261,19 +308,14 @@ static const char *const browsers[][2] = {
   {"MauiBot", "Crawlers"},
   {"stagefright", "Crawlers"},
   {"ImagesiftBot", "Crawlers"},
-  {"Bytespider", "Crawlers"},
+  {"Amazonbot", "Crawlers"},
+  {"CCBot", "Crawlers"},
   {"WordPress/", "Crawlers"},
   {"Synapse", "Crawlers"},
   {"Yahoo! Slurp", "Crawlers"},
   {"GoogleMobile", "Crawlers"},
   {"ZoteroTranslationServer", "Crawlers"},
-  {"OAI-SearchBot", "Crawlers"},
-  {"GPTBot", "Crawlers"},
-  {"PerplexityBot", "Crawlers"},
-  {"Amazonbot", "Crawlers"},
   {"SkypeUriPreview", "Crawlers"},
-  {"OAI-SearchBot", "Crawlers"},
-  {"OAI-SearchBot", "Crawlers"}, /* duplicate-safe if you dedupe elsewhere */
 
   /* Based on Firefox: place all Firefox-based browsers here */
   {"Camino", "Others"},
@@ -303,12 +345,9 @@ static const char *const browsers[][2] = {
   /* HTTP Library or HTTP Server User Agents: place here */
   {"axios", "HTTP Library"}, /* NodeJS axios */
   {"lua-resty-http", "HTTP Library"}, /* Ngx luarestyhttp module */
-  {"Apache-HttpClient", "HTTP Library"},
   {"GuzzleHttp", "HTTP Library"},
   {"RestSharp", "HTTP Library"},
   {"http.rb", "HTTP Library"},
-  {"Java-http-client", "HTTP Library"},
-  {"node-fetch", "HTTP Library"},
 
   /* Citation Services: place here */
   {"Citoid", "Citation"}, /* MediaWiki Citoid */
@@ -338,7 +377,6 @@ static const char *const browsers[][2] = {
   {"NewRelicSynthetics", "Uptime"},
   {"DatadogSynthetics", "Uptime"},
   {"ELB-HealthChecker", "Uptime"},
-  {"GoogleHC", "Uptime"},
   {"kube-probe", "Uptime"},
   {"Fastly-HealthChecker", "Uptime"},
   {"Cloudflare-Healthchecks", "Uptime"},
@@ -353,6 +391,7 @@ static const char *const browsers[][2] = {
   {"ACI Site Scanner", "Security"}, /* Can't confirm specific vendor */
 
   /* Mozilla: catch-all for Mozilla-related user agents */
+  {"Mozilla", "Others"},
   {"mozilla", "Others"}
 };
 
@@ -473,6 +512,18 @@ parse_browsers_file (void) {
   fclose (file);
 }
 
+/* Check whether a browser type belongs to a crawler category.
+ *
+ * On success, non-zero is returned.
+ * On failure, 0 is returned. */
+int
+is_crawler_type (const char *type) {
+  if (type == NULL)
+    return 0;
+
+  return !strcmp (type, BROWSER_TYPE_CRAWLERS) || !strcmp (type, BROWSER_TYPE_AI_CRAWLERS);
+}
+
 /* Determine if the user-agent is a crawler.
  *
  * On error or is not a crawler, 0 is returned.
@@ -489,7 +540,7 @@ is_crawler (const char *agent) {
     free (browser);
   free (a);
 
-  return strcmp (btype, "Crawlers") == 0 ? 1 : 0;
+  return is_crawler_type (btype);
 }
 
 /* Return the Opera 15 and beyond.
@@ -535,7 +586,7 @@ parse_crawler (char *str, char *match, char *type) {
   if (*match == '\0')
     return NULL;
 
-  xstrncpy (type, "Crawlers", BROWSER_TYPE_LEN);
+  xstrncpy (type, BROWSER_TYPE_CRAWLERS, BROWSER_TYPE_LEN);
 
   return xstrdup (match);
 }
@@ -650,8 +701,8 @@ verify_browser (char *str, char *type) {
   if (conf.unknowns_log)
     LOG_UNKNOWNS (("%-7s%s\n", "[BR]", str));
 
-  if (conf.unknowns_as_crawlers && strcmp (type, "Crawlers"))
-    xstrncpy (type, "Crawlers", BROWSER_TYPE_LEN);
+  if (conf.unknowns_as_crawlers && strcmp (type, BROWSER_TYPE_CRAWLERS))
+    xstrncpy (type, BROWSER_TYPE_CRAWLERS, BROWSER_TYPE_LEN);
   else
     xstrncpy (type, "Unknown", BROWSER_TYPE_LEN);
 

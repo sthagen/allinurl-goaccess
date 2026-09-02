@@ -47,12 +47,14 @@
 #include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 #include <inttypes.h>
 
@@ -106,6 +108,19 @@ static WINDOW *header_win, *main_win;
 
 static int main_win_height = 0;
 
+#define REQUEST_RATE_SAMPLE_SECONDS 1
+#define NANOSECONDS_PER_SECOND 1000000000L
+
+/* Private state for sampling requests observed while following live logs. */
+typedef struct GRequestRateTracker_ {
+  struct timespec sampled_at;
+  uint64_t sampled_requests;
+  _Atomic uint64_t request_rate;
+  _Atomic int enabled;
+} GRequestRateTracker;
+
+static GRequestRateTracker request_rate_tracker;
+
 /* *INDENT-OFF* */
 static GScroll gscroll = {
   {
@@ -120,7 +135,6 @@ static GScroll gscroll = {
      {0, 0, 0, 0, 0, NULL, 0}, /* VIRTUAL_HOSTS */
      {0, 0, 0, 0, 0, NULL, 0}, /* REFERRERS */
      {0, 0, 0, 0, 0, NULL, 0}, /* REFERRING_SITES */
-     {0, 0, 0, 0, 0, NULL, 0}, /* KEYPHRASES */
      {0, 0, 0, 0, 0, NULL, 0}, /* STATUS_CODES */
      {0, 0, 0, 0, 0, NULL, 0}, /* REMOTE_USER */
      {0, 0, 0, 0, 0, NULL, 0}, /* CACHE_STATUS */
@@ -130,12 +144,138 @@ static GScroll gscroll = {
 #endif
      {0, 0, 0, 0, 0, NULL, 0}, /* MIME_TYPE */
      {0, 0, 0, 0, 0, NULL, 0}, /* TLS_TYPE */
+     {0, 0, 0, 0, 0, NULL, 0}, /* UTM_CAMPAIGNS */
   },
   0,         /* current module */
   0,         /* main dashboard scroll */
   0,         /* expanded flag */
 };
 /* *INDENT-ON* */
+
+/* Get the number of processed request lines.
+ *
+ * On success, the current request count is returned.
+ * On failure, 0 is returned. */
+static uint64_t
+get_live_request_total (void) {
+  return ht_get_processed ();
+}
+
+/* Start live request-rate sampling after the initial log import. */
+static void
+start_request_rate (void) {
+  struct timespec now = { 0 };
+
+  if (clock_gettime (CLOCK_MONOTONIC, &now) == -1)
+    FATAL ("Unable to start request-rate sampling: %s", strerror (errno));
+
+  request_rate_tracker.sampled_at = now;
+  request_rate_tracker.sampled_requests = get_live_request_total ();
+  atomic_store_explicit (&request_rate_tracker.request_rate, 0, memory_order_release);
+  atomic_store_explicit (&request_rate_tracker.enabled, 1, memory_order_release);
+}
+
+/* Calculate the elapsed monotonic time between two samples.
+ *
+ * On success, the elapsed seconds are returned.
+ * On failure, 0 is returned when the end precedes the start. */
+static long double
+get_elapsed_seconds (const struct timespec *start, const struct timespec *end) {
+  int64_t nanoseconds = 0, seconds = 0;
+
+  seconds = end->tv_sec - start->tv_sec;
+  nanoseconds = end->tv_nsec - start->tv_nsec;
+  if (nanoseconds < 0) {
+    seconds--;
+    nanoseconds += NANOSECONDS_PER_SECOND;
+  }
+  if (seconds < 0)
+    return 0.0L;
+
+  return (long double) seconds + (long double) nanoseconds / NANOSECONDS_PER_SECOND;
+}
+
+/* Sample the live request rate after a complete interval has elapsed.
+ *
+ * On success, non-zero is returned when the displayed rate changed.
+ * On failure or before a complete interval elapses, 0 is returned. */
+static int
+sample_request_rate (void) {
+  struct timespec now = { 0 };
+  uint64_t current = 0, delta = 0, previous_rate = 0, rate = 0;
+  long double elapsed = 0.0L;
+
+  if (!atomic_load_explicit (&request_rate_tracker.enabled, memory_order_acquire))
+    return 0;
+  if (clock_gettime (CLOCK_MONOTONIC, &now) == -1)
+    return 0;
+
+  elapsed = get_elapsed_seconds (&request_rate_tracker.sampled_at, &now);
+  if (elapsed < REQUEST_RATE_SAMPLE_SECONDS)
+    return 0;
+
+  current = get_live_request_total ();
+  if (current >= request_rate_tracker.sampled_requests)
+    delta = current - request_rate_tracker.sampled_requests;
+
+  rate = (uint64_t) ((long double) delta * REQUEST_RATE_SCALE / elapsed + 0.5L);
+  previous_rate = atomic_exchange_explicit (&request_rate_tracker.request_rate, rate,
+                                            memory_order_acq_rel);
+  request_rate_tracker.sampled_at = now;
+  request_rate_tracker.sampled_requests = current;
+
+  return previous_rate != rate;
+}
+
+/* Check whether the configured HTML refresh interval has elapsed.
+ *
+ * On success, non-zero is returned when the report is due for refresh.
+ * On failure, the process terminates. */
+static int
+html_refresh_due (struct timespec *last_refresh) {
+  struct timespec now = { 0 };
+  long double elapsed = 0.0L;
+  uint64_t interval = 0;
+
+  if (clock_gettime (CLOCK_MONOTONIC, &now) == -1)
+    FATAL ("Unable to sample the HTML refresh interval: %s", strerror (errno));
+
+  interval = conf.html_refresh ? conf.html_refresh : HTML_REFRESH;
+  elapsed = get_elapsed_seconds (last_refresh, &now);
+  if (elapsed < interval)
+    return 0;
+
+  *last_refresh = now;
+  return 1;
+}
+
+/* Take a thread-safe snapshot of the live summary metrics.
+ *
+ * On success, the current metrics are returned.
+ * On failure, a disabled zero-valued snapshot is returned. */
+static GRealtimeStats
+get_realtime_stats (void) {
+  GRealtimeStats realtime = { 0 };
+
+  realtime.enabled = atomic_load_explicit (&request_rate_tracker.enabled, memory_order_acquire);
+  if (realtime.enabled)
+    realtime.request_rate = atomic_load_explicit (&request_rate_tracker.request_rate,
+                                                  memory_order_acquire);
+
+  return realtime;
+}
+
+/* Check whether the selected output follows live request data.
+ *
+ * On success, non-zero is returned when request-rate sampling is needed.
+ * On failure, 0 is returned. */
+static int
+should_sample_request_rate (const Logs *logs) {
+  if (logs == NULL || conf.process_and_exit || logs->load_from_disk_only)
+    return 0;
+
+  return !conf.output_stdout || conf.real_time_html;
+}
 
 /* Free malloc'd holder */
 static void
@@ -221,8 +361,11 @@ house_keeping (void) {
   free (gwsreader);
 }
 
+/* Stop active UI work and release process resources. */
 static void
 cleanup (int ret) {
+  end_spinner ();
+
   /* done, restore tty modes and reset terminal into
    * non-visual mode */
   if (!conf.output_stdout)
@@ -337,7 +480,8 @@ allocate_holder_by_module (GModule module) {
     return;
   }
 
-  load_holder_data (raw_data, holder + module, module, module_sort[module], max_choices, max_choices_sub);
+  load_holder_data (raw_data, holder + module, module, module_sort[module], max_choices,
+                    max_choices_sub);
 }
 
 /* Iterate over all modules/panels and extract data from hash
@@ -412,11 +556,11 @@ clean_stdscrn (void) {
 static void
 render_screens (uint32_t offset) {
   GColors *color = get_color (COLOR_DEFAULT);
+  GRealtimeStats realtime = { 0 };
   int row, col;
   char time_str_buf[32];
 
   getmaxyx (stdscr, row, col);
-  term_size (main_win, &main_win_height);
 
   generate_time ();
   strftime (time_str_buf, sizeof (time_str_buf), "%d/%b/%Y:%T", &now_tm);
@@ -433,7 +577,9 @@ render_screens (uint32_t offset) {
   refresh ();
 
   /* call general stats header */
-  display_general (header_win, holder);
+  realtime = get_realtime_stats ();
+  display_general (header_win, holder, &realtime);
+  term_size (header_win, main_win, &main_win_height);
   wrefresh (header_win);
 
   /* display active label based on current module */
@@ -625,11 +771,16 @@ expand_current_module (void) {
 /* Expand the clicked module/panel given the Y event coordinate. */
 static int
 expand_module_from_ypos (int y) {
+  int main_x = 0, main_y = 0;
+
+  getbegyx (main_win, main_y, main_x);
+  (void) main_x;
+
   /* ignore header/footer clicks */
-  if (y < MAX_HEIGHT_HEADER || y == LINES - 1)
+  if (y < main_y || y >= LINES - MAX_HEIGHT_FOOTER)
     return 1;
 
-  if (set_module_from_mouse_event (&gscroll, dash, y))
+  if (set_module_from_mouse_event (&gscroll, dash, y - main_y))
     return 1;
 
   reset_scroll_offsets (&gscroll);
@@ -825,12 +976,11 @@ tail_term (void) {
   free_dashboard (dash);
   allocate_holder ();
   allocate_data ();
-
-  term_size (main_win, &main_win_height);
 }
 
 static void
 tail_html (void) {
+  GRealtimeStats realtime = { 0 };
   char *json = NULL;
 
   pthread_mutex_lock (&gdns_thread.mutex);
@@ -840,8 +990,9 @@ tail_html (void) {
 
   allocate_holder ();
 
+  realtime = get_realtime_stats ();
   pthread_mutex_lock (&gdns_thread.mutex);
-  json = get_json (holder, 1);
+  json = get_json (holder, 1, &realtime);
   pthread_mutex_unlock (&gdns_thread.mutex);
 
   if (json == NULL)
@@ -856,10 +1007,12 @@ tail_html (void) {
 /* Fast-forward latest JSON data when client connection is opened. */
 static void
 fast_forward_client (int listener) {
+  GRealtimeStats realtime = { 0 };
   char *json = NULL;
 
+  realtime = get_realtime_stats ();
   pthread_mutex_lock (&gdns_thread.mutex);
-  json = get_json (holder, 1);
+  json = get_json (holder, 1, &realtime);
   pthread_mutex_unlock (&gdns_thread.mutex);
 
   if (json == NULL)
@@ -871,19 +1024,17 @@ fast_forward_client (int listener) {
   free (json);
 }
 
-/* Start reading data coming from the client side through the
- * WebSocket server. */
-void
+/* Read client data until the WebSocket server requests completion.
+ *
+ * On success, NULL is returned.
+ * On failure, NULL is returned. */
+void *
 read_client (void *ptr_data) {
   GWSReader *reader = (GWSReader *) ptr_data;
 
   /* check we have a fifo for reading */
   if (reader->fd == -1)
-    return;
-
-  pthread_mutex_lock (&reader->mutex);
-  set_self_pipe (reader->self_pipe);
-  pthread_mutex_unlock (&reader->mutex);
+    return NULL;
 
   while (1) {
     /* poll(2) will block */
@@ -891,6 +1042,8 @@ read_client (void *ptr_data) {
       break;
   }
   close (reader->fd);
+
+  return NULL;
 }
 
 /* Parse tailed lines */
@@ -1069,11 +1222,15 @@ out:
 /* Loop over and perform a follow for the given logs */
 static void
 tail_loop_html (Logs *logs) {
-  struct timespec refresh = {
-    .tv_sec = conf.html_refresh ? conf.html_refresh : HTML_REFRESH,
+  struct timespec last_refresh = { 0 };
+  struct timespec sample_interval = {
+    .tv_sec = REQUEST_RATE_SAMPLE_SECONDS,
     .tv_nsec = 0,
   };
-  int i = 0, ret = 0;
+  int i = 0, pending_update = 0, rate_changed = 0, ret = 0;
+
+  if (clock_gettime (CLOCK_MONOTONIC, &last_refresh) == -1)
+    FATAL ("Unable to start the HTML refresh interval: %s", strerror (errno));
 
   while (1) {
     if (conf.stop_processing)
@@ -1082,10 +1239,14 @@ tail_loop_html (Logs *logs) {
     for (i = 0, ret = 0; i < logs->size; ++i)
       ret |= perform_tail_follow (&logs->glog[i]); /* 0.2 secs */
 
-    if (1 == ret)
+    rate_changed = sample_request_rate ();
+    pending_update |= (ret || rate_changed);
+    if (html_refresh_due (&last_refresh) && pending_update) {
       tail_html ();
+      pending_update = 0;
+    }
 
-    if (nanosleep (&refresh, NULL) == -1 && errno != EINTR)
+    if (nanosleep (&sample_interval, NULL) == -1 && errno != EINTR)
       FATAL ("nanosleep: %s", strerror (errno));
   }
 }
@@ -1093,9 +1254,12 @@ tail_loop_html (Logs *logs) {
 /* Entry point to start processing the HTML output */
 static void
 process_html (Logs *logs, const char *filename) {
+  GRealtimeStats realtime = { 0 };
+
   /* render report */
+  realtime = get_realtime_stats ();
   pthread_mutex_lock (&gdns_thread.mutex);
-  output_html (holder, filename);
+  output_html (holder, filename, &realtime);
   pthread_mutex_unlock (&gdns_thread.mutex);
 
   /* not real time? */
@@ -1115,7 +1279,6 @@ process_html (Logs *logs, const char *filename) {
 
   set_ready_state ();
   tail_loop_html (logs);
-  close (gwswriter->fd);
 }
 
 /* Iterate over available panels and advance the panel pointer. */
@@ -1156,7 +1319,6 @@ window_resize (void) {
   werase (header_win);
   werase (main_win);
   werase (stdscr);
-  term_size (main_win, &main_win_height);
   refresh ();
 }
 
@@ -1180,13 +1342,15 @@ static void
 term_tail_logs (Logs *logs) {
   struct timespec ts = {.tv_sec = 0,.tv_nsec = 200000000 }; /* 0.2 seconds */
   uint32_t offset = 0;
-  int i, ret;
+  int i = 0, rate_changed = 0, ret = 0;
 
   for (i = 0, ret = 0; i < logs->size; ++i)
     ret |= perform_tail_follow (&logs->glog[i]);
 
-  if (1 == ret) {
+  rate_changed = sample_request_rate ();
+  if (1 == ret)
     tail_term ();
+  if (1 == ret || rate_changed) {
     offset = *logs->processed - logs->offset;
     render_screens (offset);
   }
@@ -1507,6 +1671,8 @@ standard_output (Logs *logs) {
     if (conf.real_time_html)
       setup_ws_server (gwswriter, gwsreader);
     process_html (logs, html);
+    if (conf.real_time_html)
+      stop_ws_server (gwswriter, gwsreader);
   }
 
   free (csv);
@@ -1637,6 +1803,7 @@ parse_cmd_line (int argc, char **argv) {
   set_default_static_files ();
 }
 
+/* Record a termination request for processing by the main control flow. */
 static void
 handle_signal_action (GO_UNUSED int sig_number) {
   if (sig_number == SIGINT)
@@ -1649,8 +1816,6 @@ handle_signal_action (GO_UNUSED int sig_number) {
     fprintf (stderr, "\nSignal %d caught!\n", sig_number);
   fprintf (stderr, "Closing GoAccess...\n");
 
-  if (conf.output_stdout && conf.real_time_html)
-    stop_ws_server (gwswriter, gwsreader);
   conf.stop_processing = 1;
 }
 
@@ -1684,6 +1849,15 @@ block_thread_signals (void) {
   pthread_sigmask (SIG_BLOCK, &sigset, &oldset);
 }
 
+#ifdef HAVE_LIBMAXMINDDB
+/* Require an ASN-capable MMDB whenever ASN exclusions are configured. */
+static void
+validate_asn_exclusions (void) {
+  if (conf.exclude_asn_idx && !conf.has_geoasn)
+    FATAL ("--exclude-asn requires an ASN GeoIP2 database supplied with --geoip-database.");
+}
+#endif
+
 /* Initialize various types of data. */
 static Logs *
 initializer (void) {
@@ -1704,6 +1878,9 @@ initializer (void) {
 
 #ifdef HAVE_GEOLOCATION
   init_geoip ();
+#endif
+#ifdef HAVE_LIBMAXMINDDB
+  validate_asn_exclusions ();
 #endif
 
   set_io (&pipe);
@@ -1880,6 +2057,9 @@ main (int argc, char **argv) {
   time (&end_proc);
 
   set_accumulated_time ();
+  if (should_sample_request_rate (logs))
+    start_request_rate ();
+
   if (conf.process_and_exit) {
   }
   /* stdout */

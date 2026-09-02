@@ -31,11 +31,9 @@
 #include "commons.h"
 
 /* Global UI defaults */
-#define MIN_HEIGHT        8
+#define MIN_HEIGHT        9
 #define MIN_WIDTH         0
 #define MAX_HEIGHT_FOOTER 1
-#define MAX_HEIGHT_HEADER 7
-#define OVERALL_NUM_COLS  4
 
 /* Spinner Label Format */
 #define SPIN_FMT "%s"
@@ -57,31 +55,33 @@
 #define BROWSERS_ID        "browsers"
 #define REFERRERS_ID       "referrers"
 #define REFERRING_SITES_ID "referring_sites"
-#define KEYPHRASES_ID      "keyphrases"
 #define GEO_LOCATION_ID    "geolocation"
 #define ASN_ID             "asn"
 #define STATUS_CODES_ID    "status_codes"
 #define GENER_ID           "general"
 #define MIME_TYPE_ID       "mime_type"
 #define TLS_TYPE_ID        "tls_type"
+#define UTM_CAMPAIGNS_ID   "utm_campaigns"
 
 /* Overall Statistics CSV/JSON Keys */
-#define OVERALL_STARTDATE "start_date"
-#define OVERALL_ENDDATE   "end_date"
-#define OVERALL_DATETIME  "date_time"
-#define OVERALL_REQ       "total_requests"
-#define OVERALL_VALID     "valid_requests"
-#define OVERALL_GENTIME   "generation_time"
-#define OVERALL_FAILED    "failed_requests"
-#define OVERALL_VISITORS  "unique_visitors"
-#define OVERALL_FILES     "unique_files"
-#define OVERALL_EXCL_HITS "excluded_hits"
-#define OVERALL_REF       "unique_referrers"
-#define OVERALL_NOTFOUND  "unique_not_found"
-#define OVERALL_STATIC    "unique_static_files"
-#define OVERALL_LOGSIZE   "log_size"
-#define OVERALL_BANDWIDTH "bandwidth"
-#define OVERALL_LOG       "log_path"
+#define OVERALL_STARTDATE     "start_date"
+#define OVERALL_ENDDATE       "end_date"
+#define OVERALL_DATETIME      "date_time"
+#define OVERALL_REQ           "total_requests"
+#define OVERALL_REQ_PER_SEC   "requests_per_second"
+#define OVERALL_VALID         "valid_requests"
+#define OVERALL_GENTIME       "generation_time"
+#define OVERALL_FAILED        "failed_requests"
+#define OVERALL_VISITORS      "unique_visitors"
+#define OVERALL_FILES         "unique_files"
+#define OVERALL_EXCL_HITS     "excluded_hits"
+#define OVERALL_EXCL_ASN_HITS "excluded_asn_hits"
+#define OVERALL_REF           "unique_referrers"
+#define OVERALL_NOTFOUND      "unique_not_found"
+#define OVERALL_STATIC        "unique_static_files"
+#define OVERALL_LOGSIZE       "log_size"
+#define OVERALL_BANDWIDTH     "bandwidth"
+#define OVERALL_LOG           "log_path"
 
 /* CONFIG DIALOG */
 #define CONF_MENU_H       6
@@ -157,7 +157,9 @@ typedef struct GFind_ {
 typedef struct {
   int state;
   bool curses;
+  int determinate;
   uint64_t processed;
+  uint64_t total;
   int64_t elapsed_sec;
   const char *filename;
 } SpinnerSnapshot;
@@ -192,7 +194,11 @@ typedef struct GSpinner_ {
   int y;
   pthread_mutex_t mutex;
   pthread_t thread;
+  int thread_started;
   uint64_t **processed;
+  uint64_t progress;
+  uint64_t total;
+  int determinate;
   char **filename;
   time_t start_time;
   WINDOW *win;
@@ -231,7 +237,7 @@ const char *module_to_id (GModule module);
 const char *module_to_label (GModule module);
 int get_start_end_parsing_dates (char **start, char **end, const char *f);
 void close_win (WINDOW * w);
-void display_general (WINDOW * win, GHolder * h);
+void display_general (WINDOW * win, GHolder * h, const GRealtimeStats * realtime);
 void draw_header (WINDOW * win, const char *s, const char *fmt, int y, int x, int w,
                   GColors * (*func) (void));
 void end_spinner (void);
@@ -240,9 +246,10 @@ void init_colors (int force);
 void init_windows (WINDOW ** header_win, WINDOW ** main_win);
 void lock_spinner (void);
 void set_curses_spinner (GSpinner * spinner);
+void set_spinner_progress (const char *label, uint64_t processed, uint64_t total);
 void set_input_opts (void);
 void set_wbkgd (WINDOW * main_win, WINDOW * header_win);
-void term_size (WINDOW * main_win, int *main_win_height);
+void term_size (WINDOW * header_win, WINDOW * main_win, int *main_win_height);
 void ui_spinner_create (GSpinner * spinner);
 void unlock_spinner (void);
 void update_active_module (WINDOW * header_win, GModule current);

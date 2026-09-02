@@ -63,6 +63,8 @@ extern struct tm now_tm;
 #define MAX_CHOICES_RT        50
 /* real-time sub-items */
 #define MAX_CHOICES_SUB_RT    10
+/* Preserve one decimal place when sharing a live requests-per-second rate. */
+#define REQUEST_RATE_SCALE    10ULL
 /* max default items when date-spec = min */
 #define MAX_CHOICES_MINUTE  1440 /* 24hrs */
 
@@ -105,7 +107,6 @@ typedef enum MODULES {
   VIRTUAL_HOSTS,
   REFERRERS,
   REFERRING_SITES,
-  KEYPHRASES,
   STATUS_CODES,
   REMOTE_USER,
   CACHE_STATUS,
@@ -115,6 +116,7 @@ typedef enum MODULES {
 #endif
   MIME_TYPE,
   TLS_TYPE,
+  UTM_CAMPAIGNS,
 } GModule;
 
 /* Total number of per-module storage slots (first GSMetric entries) */
@@ -228,13 +230,19 @@ typedef struct GHolderItem_ {
 typedef struct GHolder_ {
   GHolderItem *items;           /* holder items */
   GModule module;               /* current module  */
-  uint32_t idx;                      /* holder index  */
-  uint32_t holder_size;              /* number of allocated items */
+  uint32_t idx;                 /* holder index  */
+  uint32_t holder_size;         /* number of allocated items */
   uint32_t ht_size;             /* size of the hash table/store */
-  uint32_t sub_items_size;           /* number of sub items  */
-  uint32_t max_choices;              /* max items at root level */
-  uint32_t max_choices_sub;          /* max items at sub-item levels */
+  uint32_t sub_items_size;      /* number of sub items  */
+  uint32_t max_choices;         /* max items at root level */
+  uint32_t max_choices_sub;     /* max items at sub-item levels */
 } GHolder;
+
+/* Runtime-only summary metrics produced while following live logs. */
+typedef struct GRealtimeStats_ {
+  uint64_t request_rate;        /* requests per second multiplied by REQUEST_RATE_SCALE */
+  int enabled;                  /* non-zero when live request-rate sampling is active */
+} GRealtimeStats;
 
 /* Enum-to-string */
 typedef struct GEnum_ {

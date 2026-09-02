@@ -64,13 +64,16 @@
 
 #define T_BW                     _( "Tx. Amount")
 #define T_DATETIME               _( "Date/Time")
+#define T_EXCLUDE_ASN            _( "Excl. ASN Hits")
 #define T_EXCLUDE_IP             _( "Excl. IP Hits")
+#define T_EXCLUDE_IP_ASN         _( "Excl. IP / ASN Hits")
 #define T_FAILED                 _( "Failed Requests")
 #define T_GEN_TIME               _( "Log Parsing Time")
 #define T_LOG                    _( "Log Size")
 #define T_LOG_PATH               _( "Log Source")
 #define T_REFERRER               _( "Referrers")
 #define T_REQUESTS               _( "Total Requests")
+#define T_REQUESTS_PER_SEC       _( "Total Requests / Req/s")
 #define T_STATIC_FILES           _( "Static Files")
 #define T_UNIQUE404              _( "Not Found")
 #define T_UNIQUE_FILES           _( "Requested Files")
@@ -194,13 +197,6 @@
 #define REFERRING_SITES_LABEL          \
   N_("Referring Sites")
 
-#define KEYPHRASES_HEAD                \
-  N_("Keyphrases from Google's search engine")
-#define KEYPHRASES_DESC                \
-  N_("Top Keyphrases sorted by hits [, avgts, cumts, maxts]")
-#define KEYPHRASES_LABEL               \
-  N_("Keyphrases")
-
 #define GEO_LOCATION_HEAD              \
   N_("Geo Location")
 #define GEO_LOCATION_DESC              \
@@ -232,9 +228,26 @@
 #define TLS_TYPE_HEAD				\
   N_("Encryption settings")
 #define TLS_TYPE_DESC                 \
-  N_("TLS version and picked algorithm")
+  N_("TLS version, cipher suite, and key exchange group")
 #define TLS_TYPE_LABEL                \
   N_("TLS Settings")
+
+#define UTM_CAMPAIGNS_HEAD            \
+  N_("UTM Campaigns")
+#define UTM_CAMPAIGNS_DESC            \
+  N_("Medium > Source > Campaign > Content > Term with optional campaign attributes")
+#define UTM_CAMPAIGNS_LABEL           \
+  N_("UTM Campaigns")
+#define UTM_MEDIUM_NOT_SET            \
+  N_("(utm_medium not set)")
+#define UTM_SOURCE_NOT_SET            \
+  N_("(utm_source not set)")
+#define UTM_CAMPAIGN_NOT_SET          \
+  N_("(utm_campaign not set)")
+#define UTM_CONTENT_NOT_SET           \
+  N_("(utm_content not set)")
+#define UTM_TERM_NOT_SET              \
+  N_("(utm_term not set)")
 
 /* Find Labels */
 #define CISENSITIVE                    \

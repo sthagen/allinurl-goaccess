@@ -85,12 +85,6 @@ by default.
 .IP "Referring Sites"
 This panel will display only the host part but not the whole URL. The URL where
 the request came from.
-.IP "Keyphrases"
-It reports keyphrases used on Google search, Google cache, and Google translate
-that have lead to your web server. At present, it only supports Google search
-queries via HTTP. See `--ignore-panel` in your configuration file to enable it.
-.I disabled
-by default.
 .IP "Geo Location"
 Determines where an IP address is geographically located. Statistics are broken
 down by continent and country, and when city-level GeoIP data is available it
@@ -124,10 +118,18 @@ is given within the log-format variable. See
 https://www.iana.org/assignments/media-types/media-types.xhtml for more
 details.
 .IP "Encryption Settings"
-This panel shows the SSL/TLS protocol used along the Cipher Suites. This panel
-is not enabled unless
+This panel shows the SSL/TLS protocol and cipher suite. If
+.I %g
+is present, the negotiated key exchange group is nested beneath its cipher
+suite, or directly beneath the protocol when no cipher is available. This
+panel is not enabled unless
 .I %K
 is given within the log-format variable.
+.IP "UTM Campaigns"
+This panel groups campaign traffic by medium, source, campaign, content, and
+term. It also recognizes campaign ID, source platform, creative format, and
+marketing tactic parameters when present. Values are extracted from the
+requested URL and displayed as an expandable hierarchy.
 
 .P
 GoAccess panels can be reordered and their subitems expanded or collapsed from
@@ -238,27 +240,43 @@ The log-format variable followed by a space or
 .I \\\\t
 for tab-delimited, specifies the log format string.
 
-Note that if there are spaces within the format, the string needs to be
-enclosed in single/double quotes. Inner quotes need to be escaped.
+On the command line, a format containing spaces must be enclosed in quotes so
+the shell passes it as a single argument. Outer shell quotes must not be copied
+to the configuration file, where the value is read literally. For example:
+.nf
+log-format { "ClientHost": "%h", "DownstreamContentSize": "%b" }
+.fi
+.IP
+A JSON log-format must itself be valid JSON. Therefore, format specifiers must
+be enclosed in double quotes, including specifiers for values that are numbers
+in the input log, such as
+.I \(dqDownstreamContentSize\(dq: \(dq%b\(dq.
+The corresponding input value may still be a JSON number.
 .IP
 In addition to specifying the raw log/date/time formats, for simplicity, any of
 the following predefined log format names can be supplied to the
 log/date/time-format variables. GoAccess can also handle one predefined name in
 one variable and another predefined name in another variable.
 .IP
-  COMBINED     - Combined Log Format,
-  VCOMBINED    - Combined Log Format with Virtual Host,
-  COMMON       - Common Log Format,
-  VCOMMON      - Common Log Format with Virtual Host,
-  W3C          - W3C Extended Log File Format,
-  SQUID        - Native Squid Log Format,
-  CLOUDFRONT   - Amazon CloudFront Web Distribution,
-  CLOUDSTORAGE - Google Cloud Storage,
-  AWSELB       - Amazon Elastic Load Balancing,
-  AWSS3        - Amazon Simple Storage Service (S3)
-  AWSALB       - Amazon Application Load Balancer
-  CADDY        - Caddy's JSON Structured format (local/info format)
-  TRAEFIKCLF   - Traefik's CLF flavor
+  COMBINED       - Combined Log Format,
+  VCOMBINED      - Combined Log Format with full Virtual Host field,
+  VCOMBINED_PORT - Combined Log Format with required colon-delimited port,
+  COMMON         - Common Log Format,
+  VCOMMON        - Common Log Format with full Virtual Host field,
+  VCOMMON_PORT   - Common Log Format with required colon-delimited port,
+  W3C            - W3C Extended Log File Format,
+  SQUID          - Native Squid Log Format,
+  CLOUDFRONT     - Amazon CloudFront standard logs (legacy fixed schema),
+  CLOUDSTORAGE   - Google Cloud Storage,
+  AWSELB         - Amazon Elastic Load Balancing,
+  AWSS3          - Amazon Simple Storage Service (S3)
+  AWSALB         - Amazon Application Load Balancer
+  CADDY          - Caddy JSON structured access logs
+  TRAEFIKCLF     - Traefik's CLF flavor
+.IP
+VCOMBINED and VCOMMON preserve the complete whitespace-delimited Virtual Host
+field, including a port when present. Their _PORT variants require a separate
+colon-delimited port and omit it from the reported Virtual Host value.
 .IP
 .I Note:
 Generally, you need quotes around values that include white spaces, commas,
@@ -398,7 +416,9 @@ support colors.
 Disable summary metrics on the CSV output.
 .TP
 \fB\-\-no-progress
-Disable progress metrics [total requests/requests per second].
+Disable parsing and hostname resolution progress metrics. Parsing progress
+shows total requests and requests per second. Hostname resolution progress
+shows resolved, total and pending hostnames.
 .TP
 \fB\-\-no-tab-scroll
 Disable scrolling through panels when TAB is pressed or when a panel is
@@ -408,7 +428,7 @@ selected using a numeric key.
 Do not show the last updated field displayed in the HTML generated report.
 .TP
 \fB\-\-no-parsing-spinner
-Do now show the progress metrics and parsing spinner.
+Do not show the progress metrics or the parsing spinner.
 .TP
 \fB\-\-tz=<timezone>
 Outputs the report date/time data in the given timezone. Note that it uses the
@@ -468,6 +488,13 @@ Enable real-time HTML output.
 .IP
 GoAccess uses its own WebSocket server to push the data from the server to the
 client. See http://gwsocket.io for more details how the WebSocket server works.
+.IP
+While following live logs, the General panel displays the total requests and
+the current requests-per-second rate in the same summary field. The rate is
+sampled once per second from changes in the total request count and starts after
+the initial log import, so historical parsing throughput is not counted as live
+traffic. The \fB--html-refresh\fR interval controls how often the latest sample
+is sent to the browser, not the rate's sampling window.
 
 .TP
 \fB\-\-ws-auth=<jwt[:secret]> | jwt:verify:secret\fR
@@ -551,7 +578,7 @@ Example: \fB\-\-ws-auth-url=https://site.com/api/get-auth-token\fR
 When fetching the token, GoAccess uses
 .I { credentials: 'include' }
 as part of the request to securely retrieve the access token based on the
-user’s existing authentication session in your system, ensuring token retrieval
+user's existing authentication session in your system, ensuring token retrieval
 is safe as long as your users are authenticated.
 .IP
 This option allows you to integrate your existing authentication system with
@@ -571,11 +598,11 @@ The response format should match that of the initial authentication URL.
 .IP
 GoAccess offers flexible authentication options, supporting both stateless and
 stateful approaches. In the stateless approach, the refresh token is obtained
-without cookies or CSRF protection; your backend validates the refresh token’s
+without cookies or CSRF protection; your backend validates the refresh token's
 signature and issues a new access token. Alternatively, the stateful approach
 allows the initial fetch to issue JWTs along with a `csrf_token`, which is
 stored in the session. The subsequent refresh request (POST) then performs a
-CSRF check, requiring the `X-CSRF-TOKEN` header to match the session’s token.
+CSRF check, requiring the `X-CSRF-TOKEN` header to match the session's token.
 .IP
 \fBInitial Authentication:\fR
 .RS
@@ -620,10 +647,16 @@ backend must validate against the session.
 \fBPeriodic Token Validation:\fR
 .RS
 .IP \(bu 4
-After refreshing, GoAccess confirms the updated JWT’s validity with the
+After refreshing, GoAccess confirms the updated JWT's validity with the
 WebSocket server by sending:
 .IP
     { "action": "validate_token", "token": "current-jwt" }
+.IP \(bu 4
+The WebSocket server tracks the verified JWT's \fBexp\fR claim and closes the
+connection when it expires, even if the client does not send another message.
+.IP \(bu 4
+If token refresh fails or returns an unusable token, the browser clears its
+credentials and closes the authenticated WebSocket connection.
 .RE
 .IP
 \fBImportant Note:\fR For these options to function, you must specify
@@ -729,7 +762,8 @@ Enable a list of user-agents by host. For faster parsing, do not enable this
 flag.
 .TP
 \fB\-d \-\-with-output-resolver
-Enable IP resolver on HTML|JSON output.
+Enable IP resolver on HTML|JSON|CSV output. Hostname resolution progress is
+shown unless progress metrics are disabled.
 .TP
 \fB\-e \-\-exclude-ip=<IP|IP-range>
 Exclude an IPv4 or IPv6 from being counted. Applicable solely during access log
@@ -866,13 +900,13 @@ Enable parsing and displaying the given panel.
   VIRTUAL_HOSTS
   REFERRERS
   REFERRING_SITES
-  KEYPHRASES
   STATUS_CODES
   REMOTE_USER
   CACHE_STATUS
   GEO_LOCATION
   MIME_TYPE
   TLS_TYPE
+  UTM_CAMPAIGNS
 .TP
 \fB\-\-fname-as-vhost=<regex>
 Use log filename(s) as virtual host(s). POSIX regex is passed to extract
@@ -912,13 +946,13 @@ Ignore parsing and displaying the given panel.
   VIRTUAL_HOSTS
   REFERRERS
   REFERRING_SITES
-  KEYPHRASES
   STATUS_CODES
   REMOTE_USER
   CACHE_STATUS
   GEO_LOCATION
   MIME_TYPE
   TLS_TYPE
+  UTM_CAMPAIGNS
 .TP
 \fB\-\-ignore-referrer=<referrer>
 Ignore referrers from being counted. Wildcards allowed. e.g.,
@@ -1003,6 +1037,18 @@ GEOLOCATION OPTIONS
 .TP
 \fB\-g \-\-std-geoip
 Standard GeoIP database for less memory usage.
+.TP
+\fB\-\-exclude-asn=<ASN>
+Exclude requests whose client address resolves to the given Autonomous System
+Number. The option can be repeated and accepts either the numeric form, such as
+8075, or the AS-prefixed form, such as AS8075.
+
+This option is available only when GoAccess is built with GeoIP2 support and
+requires an ASN database supplied through
+.BR \-\-geoip-database .
+GoAccess exits with an error if ASN exclusions are configured without an
+ASN-capable database. Exclusions apply as records are parsed and do not remove
+matching records already restored from persistent storage.
 .TP
 \fB\-\-geoip-database=<geofile>
 Specify path to GeoIP database file. i.e., GeoLiteCity.dat.
@@ -1124,6 +1170,9 @@ date field matching the
 variable.
 .IP %v
 The canonical Server Name of the server serving the request (Virtual Host).
+.IP %p
+The server port. It must be a number from 0 through 65535 and is discarded
+after parsing.
 .IP %e
 This is the userid of the person requesting the document as determined by HTTP
 authentication.
@@ -1158,6 +1207,8 @@ The size of the object returned to the client.
 The "Referrer" HTTP request header.
 .IP %u
 The user-agent HTTP request header.
+.IP %g
+The negotiated TLS key exchange group. (In Nginx log_format: $ssl_curve)
 .IP %K
 The TLS encryption settings chosen for the connection. (In Apache LogFormat: %{SSL_PROTOCOL}x)
 .IP %k

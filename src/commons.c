@@ -66,7 +66,6 @@ static const GEnum enum_modules[] = {
   {"VIRTUAL_HOSTS"   , VIRTUAL_HOSTS}   ,
   {"REFERRERS"       , REFERRERS}       ,
   {"REFERRING_SITES" , REFERRING_SITES} ,
-  {"KEYPHRASES"      , KEYPHRASES}      ,
   {"STATUS_CODES"    , STATUS_CODES}    ,
   {"REMOTE_USER"     , REMOTE_USER}     ,
   {"CACHE_STATUS"    , CACHE_STATUS}    ,
@@ -76,6 +75,7 @@ static const GEnum enum_modules[] = {
 #endif
   {"MIME_TYPE"       , MIME_TYPE}       ,
   {"TLS_TYPE"        , TLS_TYPE}        ,
+  {"UTM_CAMPAIGNS"   , UTM_CAMPAIGNS}   ,
 };
 /* *INDENT-ON* */
 
@@ -91,7 +91,8 @@ get_max_choices_internal (int is_sub) {
 
   /* no max choices, return defaults */
   if (conf.max_items <= 0)
-    return conf.real_time_html ? rt_default : (conf.date_spec_hr == 2 ? MAX_CHOICES_MINUTE : MAX_CHOICES);
+    return conf.real_time_html ? rt_default : (conf.date_spec_hr ==
+                                               2 ? MAX_CHOICES_MINUTE : MAX_CHOICES);
 
   /* TERM */
   if (!conf.output_stdout)

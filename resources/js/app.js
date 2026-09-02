@@ -58,6 +58,8 @@ window.GoAccess = window.GoAccess || {
 		this.AppPrefs = GoAccess.Util.merge(this.AppPrefs, this.opts.prefs);
 		this.currentJWT = null;
 		this.csrfToken = null;
+		this.authInvalidated = false;
+		this.tokenRefreshTimer = null;
 
 		// WebSocket reconnection settings
 		this.wsDelay = this.currDelay = 1E3;
@@ -246,11 +248,20 @@ window.GoAccess = window.GoAccess || {
 	scheduleTokenRefresh: function (expiresIn, refreshToken) {
 		// Refresh 1 minute before expiration
 		const refreshUrl = this.AppWSConn.ws_auth_refresh_url || this.AppWSConn.ws_auth_url;
+		const expiresInSeconds = Number(expiresIn);
+		if (!refreshUrl || typeof refreshToken !== 'string' || !refreshToken.length ||
+			!Number.isFinite(expiresInSeconds) || expiresInSeconds <= 0) {
+			this.invalidateJWT();
+			return;
+		}
+
+		const refreshDelay = Math.max(0, (expiresInSeconds - this.tokenRefreshLeadTime) * 1000);
+		window.clearTimeout(this.tokenRefreshTimer);
 		// Set the timer to trigger one minute before the token expires
-		setTimeout(() => {
+		this.tokenRefreshTimer = setTimeout(() => {
 			this.refreshJWT(refreshUrl, refreshToken)
 				.then(data => {
-					if (data.status === "success") {
+					if (data.status === "success" && typeof data.access_token === 'string' && data.access_token.length) {
 						const newJwt = data.access_token;
 						const newRefreshToken = data.refresh_token;
 						const newExpiresIn = data.expires_in;
@@ -259,24 +270,43 @@ window.GoAccess = window.GoAccess || {
 						// Schedule the next refresh using the new expiration time
 						this.scheduleTokenRefresh(newExpiresIn, newRefreshToken);
 					} else {
-						// Update token without reconnecting
-						this.sendNewJWT(null);
+						this.invalidateJWT();
 					}
 				})
 				.catch(error => {
 					console.error("Error refreshing JWT:", error);
+					this.invalidateJWT();
 				});
-		}, (expiresIn - this.tokenRefreshLeadTime) * 1000);
+		}, refreshDelay);
 	},
 
 	// Sends the new JWT to the server over the already-open WebSocket connection
 	sendNewJWT: function (newJwt) {
+		if (typeof newJwt !== 'string' || !newJwt.length) {
+			this.invalidateJWT();
+			return;
+		}
+
 		if (this.socket && this.socket.readyState === WebSocket.OPEN) {
 			// Notify the server to update the JWT used for authentication
 			this.socket.send(JSON.stringify({ action: "validate_token", token: newJwt }));
 		}
 		// Also update the locally stored token
+		this.authInvalidated = false;
 		this.currentJWT = newJwt;
+	},
+
+	// Clear unusable credentials and terminate their authenticated connection
+	invalidateJWT: function () {
+		window.clearTimeout(this.tokenRefreshTimer);
+		this.tokenRefreshTimer = null;
+		this.authInvalidated = true;
+		this.currentJWT = null;
+		this.csrfToken = null;
+
+		if (this.socket && (this.socket.readyState === WebSocket.CONNECTING ||
+			this.socket.readyState === WebSocket.OPEN))
+			this.socket.close();
 	},
 
 	reconnect: function (wsConn) {
@@ -301,6 +331,7 @@ window.GoAccess = window.GoAccess || {
 	setWebSocket: function (wsConn, jwt, messageInterval) {
 		var host = null, pingId = null, uri = null, defURI = null, str = null;
 		// Store the JWT used for this connection
+		this.authInvalidated = false;
 		this.currentJWT = jwt;
 
 		// If no external messageInterval is provided, set up local message rotation
@@ -368,7 +399,8 @@ window.GoAccess = window.GoAccess || {
 			GoAccess.Nav.WSClose();
 			window.clearInterval(pingId);
 			this.socket = null;
-			this.wsTimer = setTimeout(() => { this.reconnect(wsConn); }, this.currDelay);
+			if (!this.authInvalidated)
+				this.wsTimer = setTimeout(() => { this.reconnect(wsConn); }, this.currDelay);
 		}.bind(this);
 	},
 };
@@ -628,6 +660,10 @@ GoAccess.OverallStats = {
 	renderBox: function (data, ui, row, x, idx) {
 		var wrap = $('#overall ul');
 		var box = document.createElement('li');
+		var value = GoAccess.Util.fmtValue(data[x], ui.items[x].dataType);
+
+		if (ui.items[x].secondaryKey && data.hasOwnProperty(ui.items[x].secondaryKey))
+			value += ' / ' + GoAccess.Util.fmtValue(data[ui.items[x].secondaryKey], ui.items[x].dataType);
 
 		// we need to append the element first, otherwise outerHTML won't work
 		wrap.appendChild(box);
@@ -636,7 +672,7 @@ GoAccess.OverallStats = {
 			'id': x,
 			'className': ui.items[x].className,
 			'label': ui.items[x].label,
-			'value': GoAccess.Util.fmtValue(data[x], ui.items[x].dataType),
+			'value': value,
 		});
 
 		return wrap;
@@ -967,13 +1003,13 @@ GoAccess.Nav = {
 		case 'vhosts'          : return 'th-list';
 		case 'referrers'       : return 'external-link';
 		case 'referring_sites' : return 'external-link';
-		case 'keyphrases'      : return 'google';
 		case 'status_codes'    : return 'warning';
 		case 'remote_user'     : return 'users';
 		case 'geolocation'     : return 'map-marker';
 		case 'asn'             : return 'map-marker';
 		case 'mime_type'       : return 'file-o';
 		case 'tls_type'        : return 'warning';
+		case 'utm_campaigns'   : return 'tags';
 		default                : return 'pie-chart';
 		}
 	},
@@ -1829,25 +1865,24 @@ GoAccess.Tables = {
 	getSubItemsData: function (panel) {
 		const expanded = GoAccess.Util.getProp(GoAccess.AppState, panel + '.expanded') || {};
 		const fullData = (GoAccess.getPanelData(panel) || {}).data || [];
-
 		let results = [];
+		const appendVisible = function (items, parentPath) {
+			items.forEach(function (item) {
+				const itemKey = GoAccess.Util.hashCode(item.data);
+				const itemPath = parentPath + '|' + itemKey;
 
-		fullData.forEach(function (continent) {
-			const continentKey = GoAccess.Util.hashCode(continent.data);
-			if (!expanded[continentKey]) return;
-			if (!continent.items) return;
-
-			continent.items.forEach(function (country) {
-				const countryKey = GoAccess.Util.hashCode(country.data);
-
-				if (expanded[countryKey] && country.items) {
-					// expanded country -> show e.g., its cities
-					results = results.concat(country.items);
+				if (expanded[itemPath] && item.items) {
+					appendVisible(item.items, itemPath);
 				} else {
-					// not expanded -> show e.g., country
-					results.push(country);
+					results.push(item);
 				}
 			});
+		};
+
+		fullData.forEach(function (root) {
+			const rootKey = GoAccess.Util.hashCode(root.data);
+			if (expanded[rootKey] && root.items)
+				appendVisible(root.items, rootKey);
 		});
 
 		return results;
@@ -1931,10 +1966,6 @@ GoAccess.Tables = {
 		const panel = row.getAttribute('data-panel');
 		let key = row.getAttribute('data-node-key') || row.getAttribute('data-key');
 		if (!key) return;
-
-		// If this is a nested row, we need to build the full path
-		// For simplicity, we'll assume nodeKey is unique enough for now.
-		// If collisions happen, we can later implement full path building.
 
 		const wasExpanded = this.toggleExpanded(panel, key);
 
@@ -2105,7 +2136,7 @@ GoAccess.Tables = {
 		};
 	},
 
-	renderRows: function(rows, panel, ui, dataItems, subItem, parentId, level = 0) {
+	renderRows: function(rows, panel, ui, dataItems, subItem, parentId, level = 0, parentPath = '') {
 		subItem = subItem || false;
 		level = level || 0; /* no data rows */
 		if (dataItems.length === 0 && ui.items.length) {
@@ -2134,7 +2165,8 @@ GoAccess.Tables = {
 				cellcb = this.iterUIItems.bind(this, panel, ui.items, dataItem, this.getObjectCell.bind(this));
 			}
 			/* Unique key for this node (important for nested expansion state) */
-			var nodeKey = !isString ? GoAccess.Util.hashCode(String(dataItem.data ?? '')) : null;
+			var itemKey = !isString ? GoAccess.Util.hashCode(String(dataItem.data ?? '')) : null;
+			var nodeKey = itemKey && parentPath ? parentPath + '|' + itemKey : itemKey;
 			var expanded = nodeKey && this.isExpanded(panel, nodeKey); /* Build row with indentation level */
 			var row = this.renderRow(panel, cellcb, ui, dataItem, i, subItem, parentId, expanded); /* Add level for CSS indentation */
 			row.level = level;
@@ -2143,7 +2175,7 @@ GoAccess.Tables = {
 			row.showPlaceholder = ui.hasSubItems && !row.hasSubItems;
 			rows.push(row); /* Recurse into children if expanded */
 			if (!isString && dataItem.items && dataItem.items.length && expanded) {
-				this.renderRows(rows, panel, ui, dataItem.items, true, /* is sub-item */ i, /* parent index (or could use nodeKey) */ level + 1);
+				this.renderRows(rows, panel, ui, dataItem.items, true, i, level + 1, nodeKey);
 			}
 		}
 	},
@@ -2366,6 +2398,11 @@ GoAccess.App = {
 			if (GoAccess.Util.isPanelValid(panel) || GoAccess.Util.isPanelHidden(panel))
 				continue;
 			var sort = GoAccess.Util.getProp(GoAccess.AppState, panel + '.sort');
+			// Panels introduced by later data updates have no initial sort state
+			if (!sort) {
+				GoAccess.Util.setProp(GoAccess.AppState, panel + '.sort', ui[panel].sort);
+				continue;
+			}
 			// do not sort panels if they still hold the same sort properties
 			if (JSON.stringify(sort) === JSON.stringify(ui[panel].sort))
 				continue;
