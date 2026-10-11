@@ -94,6 +94,30 @@ const size_t module_metrics_len = ARRAY_SIZE (module_metrics);
 const size_t global_metrics_len = ARRAY_SIZE (global_metrics);
 /* *INDENT-ON* */
 
+/* Given a module, get its cache
+ *
+ * On error, NULL is returned.
+ * On success, a pointer to the module cache is returned. */
+static GKCacheModule *
+get_cache_module (GModule module) {
+  GKDB *db = get_db_instance (DB_INSTANCE);
+
+  if (!db || !db->cache)
+    return NULL;
+  return &db->cache[module];
+}
+
+/* Check whether storage was initialized for a module, even if its panel is hidden.
+ *
+ * On success, non-zero is returned for initialized storage.
+ * On failure, 0 is returned for a module that was not loaded. */
+int
+ht_module_is_initialized (GModule module) {
+  GKCacheModule *cache = get_cache_module (module);
+
+  return cache && cache->keymap;
+}
+
 /* Allocate memory for a new store container GKHashStorage instance.
  *
  * On success, the newly allocated GKHashStorage is returned . */
@@ -159,11 +183,11 @@ static GKHashModule *
 init_gkhashmodule (void) {
   GKHashModule *storage = NULL;
   GModule module;
-  size_t idx = 0;
 
   storage = new_gkhmodule (TOTAL_MODULES);
-  FOREACH_MODULE (idx, module_list) {
-    module = module_list[idx];
+  for (module = 0; module < TOTAL_MODULES; ++module) {
+    if (!ht_module_is_initialized (module))
+      continue;
 
     storage[module].module = module;
     init_tables (module, storage);
@@ -208,11 +232,11 @@ free_module_metrics (GKHashModule *mhash, GModule module, uint8_t free_data) {
 static void
 free_stores (GKHashStorage *store) {
   GModule module;
-  size_t idx = 0;
 
   free_global_metrics (store->ghash);
-  FOREACH_MODULE (idx, module_list) {
-    module = module_list[idx];
+  for (module = 0; module < TOTAL_MODULES; ++module) {
+    if (!store->mhash[module].metrics[MTRC_KEYMAP].hash)
+      continue;
     free_module_metrics (store->mhash, module, 1);
   }
 
@@ -318,19 +342,6 @@ get_hash (int module, uint64_t key, GSMetric metric) {
   if ((store = get_store (hash, key)) == NULL)
     return NULL;
   return get_hash_from_store (store, module, metric);
-}
-
-/* Given a module, get its cache
- *
- * On error, NULL is returned.
- * On success, a pointer to the module cache is returned. */
-static GKCacheModule *
-get_cache_module (GModule module) {
-  GKDB *db = get_db_instance (DB_INSTANCE);
-
-  if (!db || !db->cache)
-    return NULL;
-  return &db->cache[module];
 }
 
 /* Reallocate a cache metric array to the new capacity and zero the newly
@@ -490,13 +501,11 @@ void
 free_cache (GKCacheModule *cache) {
   GKCacheModule *c = NULL;
   GModule module;
-  size_t idx = 0;
 
   if (!cache)
     return;
 
-  FOREACH_MODULE (idx, module_list) {
-    module = module_list[idx];
+  for (module = 0; module < TOTAL_MODULES; ++module) {
     c = &cache[module];
 
     des_ii32 (c->keymap, 0);
@@ -1641,30 +1650,34 @@ des_igkh (void *h) {
   kh_destroy (igkh, hash);
 }
 
-/* A wrapper to initialize a raw data structure.
+/* A wrapper to initialize a raw data structure that retains at most `limit`
+ * of a table's `ht_size` keys, or all of them given RAW_DATA_ALL.
  *
  * On success a GRawData structure is returned. */
 static GRawData *
-init_new_raw_data (GModule module, uint32_t ht_size) {
+init_new_raw_data (GModule module, datatype type, uint32_t ht_size, uint32_t limit) {
   GRawData *raw_data;
 
   raw_data = new_grawdata ();
   raw_data->idx = 0;
   raw_data->module = module;
+  raw_data->type = type;
   raw_data->size = ht_size;
-  raw_data->items = new_grawdata_item (ht_size);
+  raw_data->capacity = (limit == RAW_DATA_ALL || limit > ht_size) ? ht_size : limit;
+  raw_data->items = new_grawdata_item (raw_data->capacity);
 
   return raw_data;
 }
 
-/* Store the cache hits into raw_data.
+/* Store the top `limit` cache hits into raw_data.
  *
  * On error, NULL is returned.
  * On success the GRawData is returned */
 static GRawData *
-get_u32_raw_data (GModule module) {
+get_u32_raw_data (GModule module, uint32_t limit) {
   GKCacheModule *cache = get_cache_module (module);
   GRawData *raw_data;
+  GRawDataItem item = { 0 };
   uint32_t i, ht_size = 0;
 
   if (!cache || !cache->keymap)
@@ -1673,54 +1686,54 @@ get_u32_raw_data (GModule module) {
   for (i = 1; i <= cache->size; ++i)
     ht_size += cache->hits[i] > 0;
 
-  raw_data = init_new_raw_data (module, ht_size);
-  raw_data->type = U32;
+  raw_data = init_new_raw_data (module, U32, ht_size, limit);
 
   for (i = 1; i <= cache->size; ++i) {
     if (cache->hits[i] == 0)
       continue;
-    raw_data->items[raw_data->idx].nkey = i;
-    raw_data->items[raw_data->idx].hits = cache->hits[i];
-    raw_data->idx++;
+    item.nkey = i;
+    item.hits = cache->hits[i];
+    retain_raw_item (raw_data, item);
   }
 
   return raw_data;
 }
 
-/* Store the cache data strings into raw_data.
+/* Store the top `limit` cache data strings into raw_data.
  *
  * On error, NULL is returned.
  * On success the GRawData is returned */
 static GRawData *
-get_str_raw_data (GModule module) {
+get_str_raw_data (GModule module, uint32_t limit) {
   GKCacheModule *cache = get_cache_module (module);
   GRawData *raw_data;
+  GRawDataItem item = { 0 };
   uint32_t i;
 
   if (!cache || !cache->keymap)
     return NULL;
 
-  raw_data = init_new_raw_data (module, cache->datamap_size);
-  raw_data->type = STR;
+  raw_data = init_new_raw_data (module, STR, cache->datamap_size, limit);
 
   for (i = 1; i <= cache->size; ++i) {
     if (!cache->datamap[i])
       continue;
-    raw_data->items[raw_data->idx].nkey = i;
-    raw_data->items[raw_data->idx].data = cache->datamap[i];
-    raw_data->idx++;
+    item.nkey = i;
+    item.data = cache->datamap[i];
+    retain_raw_item (raw_data, item);
   }
 
   return raw_data;
 }
 
 /* Entry point to load the raw data from the data store into our
- * GRawData structure.
+ * GRawData structure, keeping only the top `limit` keys unless RAW_DATA_ALL
+ * is given.
  *
  * On error, NULL is returned.
  * On success the GRawData sorted is returned */
 GRawData *
-parse_raw_data (GModule module) {
+parse_raw_data (GModule module, uint32_t limit) {
   GRawData *raw_data = NULL;
 
 #ifdef _DEBUG
@@ -1732,12 +1745,12 @@ parse_raw_data (GModule module) {
 
   switch (module) {
   case VISITORS:
-    raw_data = get_str_raw_data (module);
+    raw_data = get_str_raw_data (module, limit);
     if (raw_data)
       sort_raw_str_data (raw_data, raw_data->idx);
     break;
   default:
-    raw_data = get_u32_raw_data (module);
+    raw_data = get_u32_raw_data (module, limit);
     if (raw_data)
       sort_raw_num_data (raw_data, raw_data->idx);
   }
