@@ -43,7 +43,7 @@
 #define __attribute__(x) /**/
 #endif
 #define GO_UNUSED __attribute__((unused))
-#define GO_VERSION 		"1.12"
+#define GO_VERSION 		"1.13"
 #define GO_WEBSITE 		"https://goaccess.io/"
 extern struct tm now_tm;
 
@@ -52,9 +52,9 @@ extern struct tm now_tm;
 
 /* total number of modules */
 #ifdef HAVE_GEOLOCATION
-#define TOTAL_MODULES    19
+#define TOTAL_MODULES    20
 #else
-#define TOTAL_MODULES    17
+#define TOTAL_MODULES    18
 #endif
 
 /* maximum number of items within a panel */
@@ -117,6 +117,7 @@ typedef enum MODULES {
   MIME_TYPE,
   TLS_TYPE,
   UTM_CAMPAIGNS,
+  IP_VERSION,
 } GModule;
 
 /* Total number of per-module storage slots (first GSMetric entries) */
@@ -238,9 +239,10 @@ typedef struct GHolder_ {
   uint32_t max_choices_sub;     /* max items at sub-item levels */
 } GHolder;
 
-/* Runtime-only summary metrics produced while following live logs. */
+/* Runtime-only parsing throughput and live request-rate summary. */
 typedef struct GRealtimeStats_ {
   uint64_t request_rate;        /* requests per second multiplied by REQUEST_RATE_SCALE */
+  uint64_t parsing_rate;        /* requests per parsing second, captured after initial parsing */
   int enabled;                  /* non-zero when live request-rate sampling is active */
 } GRealtimeStats;
 

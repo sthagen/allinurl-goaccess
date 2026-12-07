@@ -655,15 +655,40 @@ GoAccess.Util = {
 // OVERALL STATS
 GoAccess.OverallStats = {
 	total_requests: 0,
+	groups: [
+		{key: 'traffic', metrics: ['valid_requests', 'unique_visitors', 'bandwidth', 'static_requests', 'unique_referrers', 'average_response_size']},
+		{key: 'content', metrics: ['unique_files', 'unique_static_files', 'http_errors', 'unique_not_found', 'failed_requests', 'http_error_rate']},
+		{key: 'log', metrics: ['total_requests', 'excluded_hits', 'log_size', 'excluded_asn_hits', 'generation_time', 'log_path', 'requests_per_second']},
+	],
 
-	// Render each overall stats box
-	renderBox: function (data, ui, row, x, idx) {
-		var wrap = $('#overall ul');
-		var box = document.createElement('li');
-		var value = GoAccess.Util.fmtValue(data[x], ui.items[x].dataType);
+	/* Update existing totals without replacing the card being inspected. */
+	renderBox: function (wrap, data, ui, x) {
+		var total = wrap.querySelector('#' + x);
+		var box = total ? total.closest('li') : document.createElement('li');
+		var value = GoAccess.Comparison.formatValue(data[x], ui.items[x].dataType);
+		var detail = x === 'generation_time' && data.parsing_requests_per_second !== undefined ?
+			GoAccess.Util.fmtValue(data.parsing_requests_per_second, 'numeric') + '/s' : '';
+		var note = box.querySelector('.overall-card-detail');
 
-		if (ui.items[x].secondaryKey && data.hasOwnProperty(ui.items[x].secondaryKey))
-			value += ' / ' + GoAccess.Util.fmtValue(data[ui.items[x].secondaryKey], ui.items[x].dataType);
+		if (Array.isArray(data[x]))
+			value = data[x].join('; ');
+
+		if (total) {
+			total.textContent = value;
+			total.title = value;
+			if (detail && !note) {
+				note = document.createElement('small');
+				note.className = 'overall-card-detail';
+				total.parentNode.appendChild(note);
+			}
+			if (note) {
+				if (detail)
+					note.textContent = detail;
+				else
+					note.remove();
+			}
+			return;
+		}
 
 		// we need to append the element first, otherwise outerHTML won't work
 		wrap.appendChild(box);
@@ -672,35 +697,172 @@ GoAccess.OverallStats = {
 			'id': x,
 			'className': ui.items[x].className,
 			'label': ui.items[x].label,
+			'description': ui.items[x].description,
 			'value': value,
+			'detail': detail,
 		});
+	},
 
-		return wrap;
+	/* Update pager availability and exclude fully hidden cards from keyboard navigation. */
+	updatePage: function (section) {
+		var cards = section.querySelector('.overall-cards');
+		var overflow = cards.scrollWidth - cards.clientWidth;
+		var left = cards.scrollLeft;
+
+		section.classList.toggle('has-overflow', overflow > 1);
+		section.querySelector('[data-direction="-1"]').setAttribute('aria-disabled', String(left <= 1));
+		section.querySelector('[data-direction="1"]').setAttribute('aria-disabled', String(left >= overflow - 1));
+
+		Array.prototype.forEach.call(cards.children, function (card) {
+			card.inert = card.offsetLeft + card.offsetWidth <= left + 1 || card.offsetLeft >= left + cards.clientWidth - 1;
+		});
+	},
+
+	/* Re-evaluate paging after viewport or layout changes. */
+	updatePages: function () {
+		$$('#overall .overall-group', this.updatePage.bind(this));
+	},
+
+	/* Page by the visible card columns while keeping the navigation button focused. */
+	pageGroup: function (section, direction) {
+		var cards = section.querySelector('.overall-cards');
+		var gap = parseFloat(getComputedStyle(cards).columnGap);
+		var reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+		GoAccess.Comparison.hideTooltip();
+		cards.scrollBy({left: direction * (cards.clientWidth + gap), behavior: reduced ? 'instant' : 'smooth'});
+	},
+
+	/* Place a compact section label between its previous and next card controls. */
+	renderRail: function (section, key) {
+		var rail = document.createElement('div');
+		var heading = document.createElement('h3');
+		var label = GoAccess.i18n['overall_' + key];
+
+		rail.className = 'overall-rail';
+		heading.id = 'overall-' + key;
+		heading.textContent = label;
+		section.setAttribute('aria-labelledby', heading.id);
+
+		[-1, 1].forEach(function (direction) {
+			var button = document.createElement('button');
+
+			button.type = 'button';
+			button.dataset.direction = direction;
+			button.setAttribute('aria-controls', 'overall-cards-' + key);
+			button.setAttribute('aria-label', label + ': ' + GoAccess.i18n[direction < 0 ? 'overall_previous_cards' : 'overall_next_cards']);
+			button.title = button.getAttribute('aria-label');
+			button.textContent = direction < 0 ? '‹' : '›';
+			button.addEventListener('click', function () {
+				if (button.getAttribute('aria-disabled') !== 'true')
+					this.pageGroup(section, direction);
+			}.bind(this));
+
+			rail.appendChild(button);
+
+			if (direction < 0)
+				rail.appendChild(heading);
+		}.bind(this));
+
+		section.appendChild(rail);
+	},
+
+	/* Render enabled cards in two rows, with horizontal paging inside each group. */
+	renderGroup: function (data, ui, group) {
+		var keys = group.metrics.filter(function (key) {
+			return ui.items.hasOwnProperty(key) && data.hasOwnProperty(key);
+		});
+		var section = $('#overall .overall-group[data-group="' + group.key + '"]');
+		var cards = section && section.querySelector('.overall-cards');
+
+		if (cards) {
+			Array.prototype.forEach.call(cards.children, function (box) {
+				if (keys.indexOf(box.querySelector('.overall-card-total').id) !== -1)
+					return;
+
+				if (box.querySelector('.comparison-active'))
+					GoAccess.Comparison.hideTooltip();
+				box.remove();
+			});
+		}
+		if (!keys.length) {
+			if (section)
+				section.remove();
+			return;
+		}
+
+		if (!section) {
+			section = document.createElement('section');
+			cards = document.createElement('ul');
+			section.className = 'overall-group';
+			section.dataset.group = group.key;
+			this.renderRail(section, group.key);
+			cards.id = 'overall-cards-' + group.key;
+			cards.className = 'overall-cards';
+			cards.setAttribute('role', 'list');
+			section.appendChild(cards);
+			$('#overall .overall-groups').appendChild(section);
+			cards.addEventListener('scroll', this.updatePage.bind(this, section), {passive: true});
+		}
+
+		keys.forEach(function (key, index) {
+			var box = null;
+
+			this.renderBox(cards, data, ui, key);
+			box = cards.querySelector('#' + key).closest('li');
+			if (cards.children[index] !== box)
+				cards.insertBefore(box, cards.children[index] || null);
+		}.bind(this));
 	},
 
 	// Render overall stats
 	renderData: function (data, ui) {
-		var idx = 0, row = null;
+		var previous = null;
 
 		$('.last-updated').innerHTML = data.date_time;
-		$('#overall').innerHTML = '';
 
-		if (GoAccess.Util.isPanelHidden('general'))
+		if (GoAccess.Util.isPanelHidden('general')) {
+			GoAccess.Comparison.hideTooltip();
+			if (this.resizeObserver)
+				this.resizeObserver.disconnect();
+
+			$('#overall').innerHTML = '';
 			return false;
+		}
 
-		$('#overall').innerHTML = GoAccess.AppTpls.General.wrap.render(GoAccess.Util.merge(ui, {
-			'from': data.start_date,
-			'to': data.end_date,
-		}));
+		// Retain cards and controls so live updates preserve hover, focus and paging.
+		if (!$('#overall .overall-groups')) {
+			$('#overall').innerHTML = GoAccess.AppTpls.General.wrap.render(GoAccess.Util.merge(ui, {
+				'from': data.start_date,
+				'to': data.end_date,
+			}));
+
+			if (!this.resizeObserver)
+				this.resizeObserver = new ResizeObserver(this.updatePages.bind(this));
+
+			this.resizeObserver.observe($('#overall .overall-groups'));
+		}
+
+		$('#overall .overall-period').textContent = (data.start_date || '') +
+			(data.end_date ? ' – ' + data.end_date : '');
 		$('#overall').setAttribute('aria-labelledby', 'overall-heading');
 
-		// Iterate over general data object
-		for (var x in data) {
-			if (!data.hasOwnProperty(x) || !ui.items.hasOwnProperty(x))
-				continue;
-			row = this.renderBox(data, ui, row, x, idx);
-			idx++;
-		}
+		data = GoAccess.Comparison.deriveValues(data);
+
+		this.groups.forEach(function (group) {
+			var section = null;
+
+			this.renderGroup(data, ui, group);
+			section = $('#overall .overall-group[data-group="' + group.key + '"]');
+			if (!section)
+				return;
+			if (section.previousElementSibling !== previous)
+				section.parentNode.insertBefore(section, previous ? previous.nextElementSibling : section.parentNode.firstElementChild);
+			previous = section;
+		}.bind(this));
+
+		GoAccess.Comparison.render(data.comparison);
+		this.updatePages();
 	},
 
 	// Render general/overall analyzed requests.
@@ -1149,7 +1311,7 @@ GoAccess.Nav = {
 // RENDER PANELS
 GoAccess.Panels = {
 	events: function () {
-		$$('[data-toggle=dropdown]', function (item) {
+		$$('[data-panel][data-toggle=dropdown]', function (item) {
 			item.onclick = function (e) {
 				this.openOpts(e.currentTarget);
 			}.bind(this);
@@ -2426,8 +2588,9 @@ GoAccess.App = {
 	initDom: function () {
 		$('nav').classList.remove('hide');
 		$('.container').classList.remove('hide');
-		$('.spinner').classList.add('hide');
-		$('.app-loading-status > small').style.display = 'none';
+
+		// Hide the full overlay so it stops intercepting clicks on report controls.
+		$('.loading-container').classList.add('hide');
 
 		if (GoAccess.AppPrefs['layout'] == 'horizontal' || GoAccess.AppPrefs['layout'] == 'wide') {
 			$('.container').classList.add('container-fluid');

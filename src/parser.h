@@ -60,6 +60,7 @@
 #include "commons.h"
 #include "gslist.h"
 #include "fileio.h"
+#include "sha256.h"
 #include "utm.h"
 
 typedef struct GLogProp_ {
@@ -122,6 +123,7 @@ typedef struct GLogItem_ {
   char *tls_type_cypher;
   char *tls_type_cypher_group;
   char *tls_group;
+  const char *tls_cipher_version;       /* static name of the protocol a numeric cipher implies */
 
   char *errstr;
   struct tm dt;
@@ -132,7 +134,7 @@ typedef struct GLastParse_ {
   int64_t ts;
   uint64_t size;
   uint16_t snippetlen;
-  char snippet[READ_BYTES + 1];
+  uint8_t fingerprint[SHA256_DIGEST_SIZE];
 } GLastParse;
 
 /* Overall parsed log properties */
@@ -147,12 +149,15 @@ typedef struct GLog_ {
 
   uint16_t snippetlen;
   char snippet[READ_BYTES + 1];
+  /* A prior run may have fingerprinted a shorter prefix before the file grew. */
+  uint16_t restore_snippetlen;
+  uint8_t restore_fingerprint[SHA256_DIGEST_SIZE];
   GLastParse lp;
   GLogProp props;
   struct tm start_time;
   char *fname_as_vhost;
   char **errors;
-  FILE *pipe;
+  GFileHandle *pipe;            /* piped stdin, kept open across reads */
   pthread_mutex_t error_mutex;  // Add mutex for error array
 } GLog;
 
@@ -204,8 +209,8 @@ typedef struct GRawData_ {
 
 
 char *extract_by_delim (const char **str, const char *end);
-char *gfile_getline (GFileHandle * fh);
 char **test_format (Logs * logs, int *len);
+GFileRead gfile_getline (GFileHandle * fh, char **out);
 int parse_line (GLog * glog, char *line, int dry_run, GLogItem ** logitem_out);
 int parse_log (Logs * logs, int dry_run);
 int set_glog (Logs * logs, const char *filename);

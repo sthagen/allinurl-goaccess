@@ -31,12 +31,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <limits.h>
 
 #include "gkmhash.h"
 
 #include "error.h"
 #include "gkhash.h"
 #include "persistence.h"
+#include "comparison-recent.h"
 #include "sort.h"
 #include "util.h"
 #include "xmalloc.h"
@@ -44,6 +46,9 @@
 /* Number of cache entries to allocate when a module cache first grows. Kept
  * small since arrays double on growth and most modules hold few entries. */
 #define CACHE_INIT_CAPACITY 256
+
+/* One scratch bit represents one existing dense cache ID. */
+#define DISTINCT_WORD_BITS (sizeof (uint64_t) * CHAR_BIT)
 
 /* Per-module cache backed by dense arrays indexed by cache key (ckey).
  * ckeys are auto-incremented starting at 1, so every metric can live in a
@@ -493,6 +498,10 @@ init_cache_modules (void) {
     cache[module].keymap = new_ii32_ht ();
   }
 
+  /* Hidden hosts must also be restored and rewritten when masking old data. */
+  if (conf.anonymize_ip && !cache[HOSTS].keymap)
+    cache[HOSTS].keymap = new_ii32_ht ();
+
   return cache;
 }
 
@@ -715,6 +724,11 @@ ht_insert_datamap (GModule module, uint32_t date, uint32_t key, const char *valu
   int ret = 0;
 
   if (!hash)
+    return -1;
+
+  /* Values are immutable: repeated requests must not allocate and discard
+   * another copy of a label that is already stored. */
+  if (kh_get (is32, hash, key) != kh_end (hash))
     return -1;
 
   dupval = xstrdup (value);
@@ -1062,6 +1076,42 @@ ht_get_size_datamap (GModule module) {
     return 0;
 
   return cache->datamap_size;
+}
+
+/* Size a scratch bitset for a module's one-based dense IDs, including bit zero.
+ *
+ * On success, the required number of bytes is returned.
+ * For an absent or empty module, zero is returned. */
+size_t
+ht_distinct_bytes (GModule module) {
+  GKCacheModule *cache = get_cache_module (module);
+
+  if (!cache || !cache->datamap_size)
+    return 0;
+
+  return ((size_t) cache->size / DISTINCT_WORD_BITS + 1) * sizeof (uint64_t);
+}
+
+/* Find the current dense cache ID for an existing stored identity.
+ *
+ * On success, the one-based ID is returned.
+ * For an absent panel or identity, zero is returned. */
+uint32_t
+ht_get_cache_key (GModule module, uint32_t identity) {
+  return cache_get_ckey (get_cache_module (module), identity);
+}
+
+/* Count a cache ID only on its first appearance in a scratch set. */
+void
+ht_distinct_insert (GDistinctSet *set, uint32_t key) {
+  uint64_t bit = UINT64_C (1) << (key % DISTINCT_WORD_BITS);
+  size_t word = key / DISTINCT_WORD_BITS;
+
+  if (!set || (set->bits[word] & bit))
+    return;
+
+  set->bits[word] |= bit;
+  set->count++;
 }
 
 /* Get the total number of unique visitors across all dates. The per-date
@@ -1521,6 +1571,11 @@ invalidate_date (int date) {
   }
 
   destroy_date_stores (date);
+  comparison_recent_remove (date);
+
+  /* Retiring dates with missing or ambiguous statuses can make exact error counts usable. */
+  if (db->comparison.incomplete_http_errors)
+    comparison_restore_counters ();
 
   return 0;
 }

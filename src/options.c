@@ -46,6 +46,7 @@
 #endif
 
 #include "options.h"
+#include "comparison.h"
 
 #include "error.h"
 #include "labels.h"
@@ -76,6 +77,7 @@ static const struct option long_opts[] = {
   {"exclude-ip"           , required_argument , 0 , 'e' } ,
 #ifdef HAVE_LIBMAXMINDDB
   {"exclude-asn"          , required_argument , 0 , 0  } ,
+  {"include-asn"          , required_argument , 0 , 0  } ,
 #endif
 #ifdef HAVE_LIBGEOIP
   {"std-geoip"            , no_argument       , 0 , 'g' } ,
@@ -103,6 +105,7 @@ static const struct option long_opts[] = {
   {"anonymize-level"      , required_argument , 0 , 0  }  ,
   {"color"                , required_argument , 0 , 0  }  ,
   {"color-scheme"         , required_argument , 0 , 0  }  ,
+  {"compare-window"       , required_argument , 0 , 0  }  ,
   {"crawlers-only"        , no_argument       , 0 , 0  }  ,
   {"chunk-size"           , required_argument , 0 , 0  }  ,
   {"daemonize"            , no_argument       , 0 , 0  }  ,
@@ -255,7 +258,8 @@ cmd_help (void)
 #ifdef HAVE_LIBSSL
   "  --ws-auth=<jwt[:secret]>        - Enables WebSocket authentication using a\n"
   "                                    JSON Web Token (JWT). Optionally, a secret key\n"
-  "                                    can be provided for verification.\n"
+  "                                    of at least 32 bytes can be provided for\n"
+  "                                    verification.\n"
   "  --ws-auth-expire=<secs>         - Time after which the JWT expires.\n"
   "  --ws-auth-url=<url>             - URL to fetch the initial JWT .\n"
   "                                    e.g., https://site.com/api/get-auth-token\n"
@@ -304,8 +308,8 @@ cmd_help (void)
   "  --4xx-to-unique-count           - Add 4xx client errors to the unique\n"
   "                                    visitors count.\n"
   "  --all-static-files              - Include static files with a query string.\n"
-  "  --anonymize-ip                  - Anonymize IP addresses before outputting to\n"
-  "                                    report.\n"
+  "  --anonymize-ip                  - Anonymize host addresses before storage\n"
+  "                                    and reporting.\n"
   "  --anonymize-level=<1|2|3>       - Anonymization levels: 1 => default, 2 =>\n"
   "                                    strong, 3 => pedantic.\n"
   "  --chunk-size=<256-32768>        - Number of lines processed in each data chunk\n"
@@ -313,6 +317,8 @@ cmd_help (void)
   "  --concat-vhost-req              - Prepend the virtual host to the request\n"
   "                                    field. Requires %%v in the log format.\n"
   "  --crawlers-only                 - Parse and display only crawlers.\n"
+  "  --compare-window=<window>       - Maximum comparison: off (default), 1h, 6h,\n"
+  "                                    12h, 1d, 3d, 7d, 14d, 30d. Bounds RAM/history.\n"
   "  --date-spec=<date|hr|min>       - Date specificity. Possible values: `date`\n"
   "                                    (default), `hr` or `min`.\n"
   "  --db-path=<path>                - Persist data to disk on exit to the given\n"
@@ -365,6 +371,10 @@ cmd_help (void)
 #ifdef HAVE_LIBMAXMINDDB
   "  --exclude-asn=<ASN>             - Exclude requests from an ASN. Accepts the\n"
   "                                    numeric form or AS-prefixed form.\n"
+  "  --include-asn=<ASN>             - Only include requests from the given ASN.\n"
+  "                                    All other requests, including those with\n"
+  "                                    no resolvable ASN, are dropped. Accepts\n"
+  "                                    the numeric form or AS-prefixed form.\n"
 #endif
   "  --geoip-database=<path>         - Specify path to GeoIP database file.\n"
   "                                    i.e., GeoLiteCity.dat, GeoIPv6.dat ...\n"
@@ -527,92 +537,113 @@ parse_ws_auth_expire_option (const char *input) {
   return 0;
 }
 
- /**
- * Reads a JWT secret from a file path
- * @param path File path containing the secret
- * @return 0 on success, 1 on failure
- */
+/* Environment variable that supplies the signing secret for a plain --ws-auth=jwt. */
+#define WS_AUTH_SECRET_ENV "GOACCESS_WSAUTH_SECRET"
+/* Origin reported for a secret written directly in the option value. */
+#define WS_AUTH_OPTION_NAME "--ws-auth"
+/* Whether GoAccess issues the JWT itself or only verifies an externally issued one. */
+#define WS_AUTH_ISSUE_LOCALLY 0
+#define WS_AUTH_VERIFY_ONLY 1
+
+/* Store a resolved WebSocket auth secret, taking ownership of it.
+ *
+ * On success, 0 is returned and the secret replaces any earlier one.
+ * On a missing or too short secret, 1 is returned and the secret is freed. */
 static int
-parse_jwt_from_file (const char *path) {
-  conf.ws_auth_secret = read_secret_from_file (path);
-  if (conf.ws_auth_secret == NULL) {
-    fprintf (stderr, "Failed to read secret from file: %s\n", path);
+set_ws_auth_secret (char *secret, const char *origin, int verify_only) {
+  /* A source that could not produce a secret has already reported why. */
+  if (secret == NULL)
+    return 1;
+
+  /* Every --ws-auth form funnels through this check, so none of them can
+   * enable authentication with a key that is empty or weak enough to guess. */
+  if (!is_valid_ws_auth_secret (secret)) {
+    fprintf (stderr, "WebSocket auth secret in %s must be at least %d bytes long, got %zu\n",
+             origin, WS_AUTH_SECRET_MIN_LEN, strlen (secret));
+    free (secret);
     return 1;
   }
-  conf.ws_auth_verify_only = 1;
+
+  free (conf.ws_auth_secret);
+  conf.ws_auth_secret = secret;
+  conf.ws_auth_verify_only = verify_only;
+
   return 0;
 }
 
-/**
- * Retrieves a JWT secret from an environment variable
- * @param env_var Environment variable name (without '$' prefix)
- * @return 0 on success, 1 on failure
- */
+/* Use the first line of a file as the WebSocket auth secret.
+ *
+ * On success, 0 is returned.
+ * On an unreadable file or a too short secret, 1 is returned. */
 static int
-parse_jwt_from_env (const char *env_var) {
-  const char *env_secret = getenv (env_var);
-  if (env_secret != NULL) {
-    conf.ws_auth_secret = strdup (env_secret);
-    conf.ws_auth_verify_only = 1;
-    return 0;
-  }
-  fprintf (stderr, "Environment variable %s not found\n", env_var);
-  return 1;
+parse_jwt_from_file (const char *path, int verify_only) {
+  char *secret = NULL;
+
+  secret = read_secret_from_file (path);
+  if (secret == NULL)
+    fprintf (stderr, "Failed to read secret from file: %s\n", path);
+
+  return set_ws_auth_secret (secret, path, verify_only);
 }
 
-/**
- * Handles the 'verify:' prefix for JWT authentication
- * @param secret_spec Secret specification string
- * @return 0 on success, 1 on failure
- */
+/* Use the value of an environment variable as the WebSocket auth secret.
+ *
+ * On success, 0 is returned.
+ * On an unset variable or a too short secret, 1 is returned. */
+static int
+parse_jwt_from_env (const char *env_var, int verify_only) {
+  const char *env_secret = NULL;
+
+  env_secret = getenv (env_var);
+  if (env_secret == NULL) {
+    fprintf (stderr, "Environment variable %s not found\n", env_var);
+    return 1;
+  }
+
+  return set_ws_auth_secret (xstrdup (env_secret), env_var, verify_only);
+}
+
+/* Resolve the secret of the 'jwt:verify:' form from a file, an environment
+ * variable, or the specification itself, in that order.
+ *
+ * On success, 0 is returned.
+ * On an unresolvable or too short secret, 1 is returned. */
 static int
 parse_jwt_verify_option (const char *secret_spec) {
-  /* First try to read from file */
-  if (access (secret_spec, F_OK) == 0) {
-    return parse_jwt_from_file (secret_spec);
-  }
+  if (access (secret_spec, F_OK) == 0)
+    return parse_jwt_from_file (secret_spec, WS_AUTH_VERIFY_ONLY);
 
-  /* Then try environment variable if path contains '$' */
-  if (*secret_spec == '$') {
-    return parse_jwt_from_env (secret_spec + 1);
-  }
+  if (*secret_spec == '$')
+    return parse_jwt_from_env (secret_spec + 1, WS_AUTH_VERIFY_ONLY);
 
-  /* Finally use as direct secret string */
-  conf.ws_auth_verify_only = 1;
-  conf.ws_auth_secret = strdup (secret_spec);
-  return 0;
+  return set_ws_auth_secret (xstrdup (secret_spec), WS_AUTH_OPTION_NAME, WS_AUTH_VERIFY_ONLY);
 }
 
-/**
- * Handles the legacy JWT format without 'verify:' prefix
- * @param remainder String after 'jwt:' prefix
- * @return 0 on success
- */
+/* Resolve the secret of the legacy 'jwt:' form from a file or the remainder itself.
+ *
+ * On success, 0 is returned.
+ * On an unreadable file or a too short secret, 1 is returned. */
 static int
 parse_legacy_jwt_option (const char *remainder) {
-  if (access (remainder, F_OK) == 0) {
-    conf.ws_auth_secret = read_secret_from_file (remainder);
-  } else {
-    conf.ws_auth_secret = strdup (remainder);
-  }
-  return 0;
+  if (access (remainder, F_OK) == 0)
+    return parse_jwt_from_file (remainder, WS_AUTH_ISSUE_LOCALLY);
+
+  return set_ws_auth_secret (xstrdup (remainder), WS_AUTH_OPTION_NAME, WS_AUTH_ISSUE_LOCALLY);
 }
 
-/**
- * Handles the plain 'jwt' option with no additional parameters
- * @return 0 on success
- */
+/* Resolve the secret of the plain 'jwt' form from the environment or generate one.
+ *
+ * On success, 0 is returned.
+ * On a too short environment secret or a failed generation, 1 is returned. */
 static int
 parse_plain_jwt_option (void) {
-  /* Try to get secret from environment variable */
-  const char *env_secret = getenv ("GOACCESS_WSAUTH_SECRET");
-  if (env_secret != NULL) {
-    conf.ws_auth_secret = strdup (env_secret);
-  } else {
-    /* Fallback to generating a secret */
-    conf.ws_auth_secret = generate_ws_auth_secret ();
-  }
-  return 0;
+  /* A variable that is set but empty is reported as a misconfiguration
+   * instead of being silently replaced with a generated secret. */
+  if (getenv (WS_AUTH_SECRET_ENV) != NULL)
+    return parse_jwt_from_env (WS_AUTH_SECRET_ENV, WS_AUTH_ISSUE_LOCALLY);
+
+  return set_ws_auth_secret (generate_ws_auth_secret (), WS_AUTH_OPTION_NAME,
+                             WS_AUTH_ISSUE_LOCALLY);
 }
 
 /**
@@ -624,11 +655,11 @@ parse_plain_jwt_option (void) {
  * --ws-auth="jwt:verify:$GOACCESS_WSAUTH_SECRET"
  *
  * # Use direct secret string
- * --ws-auth="jwt:verify:my_super_secret_key"
+ * --ws-auth="jwt:verify:<secret>"
  *
  * # Legacy formats still work
  * --ws-auth="jwt:/path/to/secret"
- * --ws-auth="jwt:super_secret_key"
+ * --ws-auth="jwt:<secret>"
  * --ws-auth="jwt" // generate one
  *
  * Parses websocket authentication options
@@ -655,13 +686,8 @@ parse_ws_auth_option (const char *optarg) {
     return 1;
 
   /* Check for "verify:" prefix */
-  if (strncmp (remainder, "verify:", 7) == 0) {
-    // Ensure that there is a secret specification after "verify:"
-    if (remainder[7] == '\0') {
-      return 1; /* "verify:" with nothing following is invalid */
-    }
+  if (strncmp (remainder, "verify:", 7) == 0)
     return parse_jwt_verify_option (remainder + 7);
-  }
 
   /* Legacy jwt:secret format */
   return parse_legacy_jwt_option (remainder);
@@ -715,27 +741,26 @@ parse_asn (const char *value, uint32_t *asn) {
   return 0;
 }
 
-/* Add an ASN exclusion while keeping the configuration array sorted. */
+/* Add an ASN to an exclusion or inclusion list while keeping it sorted. */
 static void
-add_excluded_asn (const char *value) {
+add_asn (const char *opt, const char *value, uint32_t *list, int *len) {
   uint32_t asn = 0;
   int idx = 0;
 
   if (parse_asn (value, &asn))
-    FATAL ("Invalid --exclude-asn value: %s", value ? value : "(null)");
+    FATAL ("Invalid --%s value: %s", opt, value ? value : "(null)");
 
-  while (idx < conf.exclude_asn_idx && conf.exclude_asns[idx] < asn)
+  while (idx < *len && list[idx] < asn)
     idx++;
 
-  if (idx < conf.exclude_asn_idx && conf.exclude_asns[idx] == asn)
+  if (idx < *len && list[idx] == asn)
     return;
-  if (conf.exclude_asn_idx >= MAX_EXCLUDE_ASNS)
-    FATAL ("Maximum number of --exclude-asn options reached: %d", MAX_EXCLUDE_ASNS);
+  if (*len >= MAX_ASN_RULES)
+    FATAL ("Maximum number of --%s options reached: %d", opt, MAX_ASN_RULES);
 
-  memmove (&conf.exclude_asns[idx + 1], &conf.exclude_asns[idx],
-           (conf.exclude_asn_idx - idx) * sizeof (*conf.exclude_asns));
-  conf.exclude_asns[idx] = asn;
-  conf.exclude_asn_idx++;
+  memmove (&list[idx + 1], &list[idx], (*len - idx) * sizeof (*list));
+  list[idx] = asn;
+  (*len)++;
 }
 #endif
 
@@ -805,7 +830,10 @@ parse_long_opt (const char *name, const char *oarg) {
   /* max items */
   if (!strcmp ("max-items", name)) {
     char *sEnd;
-    int max = strtol (oarg, &sEnd, 10);
+    int max = 0;
+
+    errno = 0;
+    max = strtol (oarg, &sEnd, 10);
     if (oarg == sEnd || *sEnd != '\0' || errno == ERANGE)
       conf.max_items = 1;
     else
@@ -1000,6 +1028,13 @@ parse_long_opt (const char *name, const char *oarg) {
       FATAL ("The hard limit of --chunk-size is 1048576.");
   }
 
+  if (!strcmp ("compare-window", name)) {
+    conf.compare_window = comparison_parse_window (oarg);
+    if (conf.compare_window < 0)
+      FATAL ("Invalid --compare-window. Use off, 1h, 6h, 12h, 1d, 3d, 7d, 14d, or 30d.");
+    conf.compare_max_window = conf.compare_window;
+  }
+
   /* crawlers only */
   if (!strcmp ("crawlers-only", name))
     conf.crawlers_only = 1;
@@ -1068,7 +1103,10 @@ parse_long_opt (const char *name, const char *oarg) {
   /* number of line tests */
   if (!strcmp ("num-tests", name)) {
     char *sEnd;
-    int tests = strtol (oarg, &sEnd, 10);
+    int tests = 0;
+
+    errno = 0;
+    tests = strtol (oarg, &sEnd, 10);
     if (oarg == sEnd || *sEnd != '\0' || errno == ERANGE)
       return;
     conf.num_tests = tests >= 0 ? tests : 0;
@@ -1077,7 +1115,10 @@ parse_long_opt (const char *name, const char *oarg) {
   /* number of days to keep in storage */
   if (!strcmp ("keep-last", name)) {
     char *sEnd;
-    int keeplast = strtol (oarg, &sEnd, 10);
+    int keeplast = 0;
+
+    errno = 0;
+    keeplast = strtol (oarg, &sEnd, 10);
     if (oarg == sEnd || *sEnd != '\0' || errno == ERANGE)
       return;
     conf.keep_last = keeplast >= 0 ? keeplast : 0;
@@ -1086,7 +1127,10 @@ parse_long_opt (const char *name, const char *oarg) {
   /* refresh html every X seconds */
   if (!strcmp ("html-refresh", name)) {
     char *sEnd;
-    uint64_t ref = strtoull (oarg, &sEnd, 10);
+    uint64_t ref = 0;
+
+    errno = 0;
+    ref = strtoull (oarg, &sEnd, 10);
     if (oarg == sEnd || *sEnd != '\0' || errno == ERANGE)
       return;
     conf.html_refresh = ref >= 1 && ref <= 60 ? ref : 0;
@@ -1137,7 +1181,11 @@ parse_long_opt (const char *name, const char *oarg) {
 #ifdef HAVE_LIBMAXMINDDB
   /* exclude requests originating from an ASN */
   if (!strcmp ("exclude-asn", name))
-    add_excluded_asn (oarg);
+    add_asn (name, oarg, conf.exclude_asns, &conf.exclude_asn_idx);
+
+  /* only include requests originating from an ASN */
+  if (!strcmp ("include-asn", name))
+    add_asn (name, oarg, conf.include_asns, &conf.include_asn_idx);
 #endif
 
   /* specifies the path of the GeoIP City database file */

@@ -44,6 +44,7 @@
 
 #include "browsers.h"
 #include "commons.h"
+#include "comparison-recent.h"
 #include "error.h"
 #include "gkhash.h"
 #include "opesys.h"
@@ -140,6 +141,34 @@ get_continent_for_country (const char *country) {
 }
 
 #endif
+
+/* Group a parsed client address by its family without allocating a key.
+ *
+ * On success, the family key is assigned and 0 is returned.
+ * On failure (a missing client address), 1 is returned. */
+static int
+gen_ip_version_key (GKeyData *kdata, GLogItem *logitem) {
+  static const char *const families[] = {
+    [TYPE_IPINV] = "Unknown",
+    [TYPE_IPV4] = "IPv4",
+    [TYPE_IPV6] = "IPv6",
+  };
+  int family = logitem->type_ip;
+
+  if (!logitem->host)
+    return 1;
+
+  /* Normal parsing already validated the address. With validation disabled,
+   * classify it here without rejecting hostnames or other non-IP tokens. */
+  if (family == TYPE_IPINV && conf.no_ip_validation)
+    invalid_ipaddr (logitem->host, &family);
+
+  kdata->data = families[family];
+  kdata->dhash = djb2 ((const unsigned char *) families[family]);
+  kdata->numdate = logitem->numdate;
+
+  return 0;
+}
 
 /* private prototypes */
 /* key/data generators for each module */
@@ -496,6 +525,21 @@ static const GParse paneling[] = {
     NULL,
     NULL,
     0, /* vkey_data */
+  }, {
+    IP_VERSION,
+    gen_ip_version_key,
+    insert_data,
+    NULL,
+    insert_hit,
+    insert_visitor,
+    insert_bw,
+    insert_cumts,
+    insert_maxts,
+    NULL,
+    NULL,
+    NULL,
+    /* Address family is fixed for a visitor, so no per-visitor set is needed. */
+    1, /* vkey_data */
   },
 };
 /* *INDENT-ON* */
@@ -693,12 +737,22 @@ count_bw (int numdate, uint64_t resp_size) {
   ht_inc_cnt_bw (numdate, resp_size);
 }
 
+/* Increment an overall counter while serializing storage access. */
+static void
+count_overall (const char *key) {
+  /* parsing workers reach the overall counters concurrently, and the table
+   * holding them is not synchronized on its own */
+  lock_spinner ();
+  ht_inc_cnt_overall (key, 1);
+  unlock_spinner ();
+}
+
 /* Keep track of all invalid log strings. */
 static void
 count_invalid (GLog *glog, GLogItem *logitem, const char *line) {
   uint8_t idx = 0;
   atomic_fetch_add (&glog->invalid, 1);
-  ht_inc_cnt_overall ("failed_requests", 1);
+  count_overall ("failed_requests");
 
   if (conf.invalid_requests_log) {
     LOG_INVALID (("%s", line));
@@ -767,14 +821,6 @@ count_process_and_invalid (GLog *glog, GLogItem *logitem, const char *line) {
   count_invalid (glog, logitem, line);
 }
 
-/* Increment an exclusion counter while serializing storage access. */
-static void
-count_excluded (const char *key) {
-  lock_spinner ();
-  ht_inc_cnt_overall (key, 1);
-  unlock_spinner ();
-}
-
 #ifdef HAVE_GEOLOCATION
 /* Resolve and cache the ASN metadata for a parsed log item.
  *
@@ -804,44 +850,58 @@ resolve_asn (GLogItem *logitem) {
 int
 excluded_ip (GLogItem *logitem) {
   if (conf.ignore_ip_idx && ip_in_range (logitem->host)) {
-    count_excluded ("excluded_ip");
+    count_overall ("excluded_ip");
     return 0;
   }
   return 1;
 }
 
 #ifdef HAVE_LIBMAXMINDDB
-/* Check whether an ASN appears in the sorted exclusion list.
+/* Check whether an ASN appears in a sorted ASN list.
  *
  * If the ASN is present, 1 is returned.
  * If the ASN is absent, 0 is returned. */
 static int
-asn_is_excluded (uint32_t asn) {
-  int high = conf.exclude_asn_idx, low = 0, mid = 0;
+asn_in_list (uint32_t asn, const uint32_t *list, int len) {
+  int high = len, low = 0, mid = 0;
 
   while (low < high) {
     mid = low + (high - low) / 2;
-    if (conf.exclude_asns[mid] < asn)
+    if (list[mid] < asn)
       low = mid + 1;
     else
       high = mid;
   }
 
-  return low < conf.exclude_asn_idx && conf.exclude_asns[low] == asn;
+  return low < len && list[low] == asn;
 }
 
-/* Determine whether a request's resolved ASN should be excluded.
+/* Determine whether a request should be kept based on its resolved ASN.
+ *
+ * With --include-asn, only requests from a listed ASN are kept; requests
+ * without a resolvable ASN are dropped. --exclude-asn is applied after that.
  *
  * If the request should be kept, 1 is returned.
  * If the request is excluded, 0 is returned. */
 int
 excluded_asn (GLogItem *logitem) {
-  if (!conf.exclude_asn_idx || resolve_asn (logitem))
-    return 1;
-  if (!asn_is_excluded (logitem->asn_number))
+  int keep = 1;
+
+  if (!conf.exclude_asn_idx && !conf.include_asn_idx)
     return 1;
 
-  count_excluded ("excluded_asn");
+  if (resolve_asn (logitem))
+    keep = !conf.include_asn_idx;
+  else if (conf.include_asn_idx &&
+           !asn_in_list (logitem->asn_number, conf.include_asns, conf.include_asn_idx))
+    keep = 0;
+  else if (asn_in_list (logitem->asn_number, conf.exclude_asns, conf.exclude_asn_idx))
+    keep = 0;
+
+  if (keep)
+    return 1;
+
+  count_overall ("excluded_asn");
   return 0;
 }
 #endif
@@ -1214,10 +1274,32 @@ gen_host_key (GKeyData *kdata, GLogItem *logitem) {
   if (!logitem->host)
     return 1;
 
-  get_kdata (kdata, logitem->host, logitem->host);
+  if (conf.anonymize_ip) {
+    anonymize_host (logitem->host, kdata->data_buffer);
+    get_kdata (kdata, kdata->data_buffer, kdata->data_buffer);
+  } else {
+    get_kdata (kdata, logitem->host, logitem->host);
+  }
   kdata->numdate = logitem->numdate;
 
   return 0;
+}
+
+/* Assign the OS of a client in the "Others" browser category, keeping the
+ * client itself as its OS when the user agent names no platform. */
+static void
+set_others_os (GLogItem *logitem, char *agent) {
+  char os_type[OPESYS_TYPE_LEN] = "";
+
+  /* In-app browsers such as Instagram still name their platform, while
+   * generic clients such as curl do not. */
+  if ((logitem->os = match_os (agent, os_type)) != NULL) {
+    logitem->os_type = xstrdup (os_type);
+    return;
+  }
+
+  logitem->os = xstrdup (logitem->browser);
+  logitem->os_type = xstrdup (logitem->browser_type);
 }
 
 /* Add browsers/OSs our logitem structure and reuse crawlers if applicable. */
@@ -1230,9 +1312,11 @@ set_browser_os (GLogItem *logitem) {
   logitem->browser = verify_browser (a1, browser_type);
   logitem->browser_type = xstrdup (browser_type);
 
-  if (is_crawler_type (logitem->browser_type) || !strcmp (logitem->browser_type, "Others")) {
+  if (is_crawler_type (logitem->browser_type)) {
     logitem->os = xstrdup (logitem->browser);
     logitem->os_type = xstrdup (browser_type);
+  } else if (!strcmp (logitem->browser_type, "Others")) {
+    set_others_os (logitem, a2);
   } else {
     logitem->os = verify_os (a2, os_type);
     logitem->os_type = xstrdup (os_type);
@@ -1392,11 +1476,14 @@ static int
 gen_tls_type_key (GKeyData *kdata, GLogItem *logitem) {
   const char *cipher = NULL, *tls = NULL;
 
-  if (!logitem->tls_type)
-    return 1;
-
   /* '-' means no TLS at all, just ignore for the panel? */
-  tls = extract_tlsmajor (logitem->tls_type);
+  if (logitem->tls_type)
+    tls = extract_tlsmajor (logitem->tls_type);
+
+  /* The logged protocol is authoritative whichever field came first; the one
+   * a numeric cipher implies only stands in when none was logged. */
+  if (!tls)
+    tls = logitem->tls_cipher_version;
 
   if (!tls)
     return 1;
@@ -1686,16 +1773,16 @@ set_datamap (GLogItem *logitem, GKeyData *kdata, const GParse *parse) {
 
 /* Set data mapping and metrics. */
 static void
-map_log (GLogItem *logitem, const GParse *parse, GModule module) {
+map_log (GLogItem *logitem, const GParse *parse, GModule module, uint64_t comparison_stamp) {
   GKeyData kdata;
 #ifdef HAVE_GEOLOCATION
-  char city_key[GEO_CITY_KEY_LEN];
+  char data_buffer[MAX (GEO_CITY_KEY_LEN, INET6_ADDRSTRLEN)];
+#else
+  char data_buffer[INET6_ADDRSTRLEN];
 #endif
 
   new_modulekey (&kdata);
-#ifdef HAVE_GEOLOCATION
-  kdata.data_buffer = city_key;
-#endif
+  kdata.data_buffer = data_buffer;
   /* set key data into out structure */
   if (parse->key_data (&kdata, logitem) == 1)
     return;
@@ -1724,8 +1811,12 @@ map_log (GLogItem *logitem, const GParse *parse, GModule module) {
     kdata.root_nkey = insert_rkeymap (module, &kdata);
 
   /* each module requires a root key/value */
-  if (parse->datamap && kdata.data)
+  if (parse->datamap && kdata.data) {
     set_datamap (logitem, &kdata, parse);
+    comparison_recent_record (module, module == VISITORS ?
+                              (logitem->uniq_key && include_uniq (logitem) ? (uint32_t) logitem->uniq_nkey : 0) : kdata.dhash,
+                              comparison_stamp);
+  }
 }
 
 static void
@@ -1781,6 +1872,7 @@ process_log (GLogItem *logitem) {
   const GParse *parse = NULL;
   size_t idx = 0;
   uint32_t numdate = logitem->numdate;
+  uint64_t comparison_stamp = 0;
 
   if (conf.keep_last > 0 && clean_old_data_by_date (numdate) == -1)
     return;
@@ -1796,6 +1888,8 @@ process_log (GLogItem *logitem) {
   if (logitem->uniq_nkey == 0)
     return;
 
+  comparison_stamp = comparison_record (logitem);
+
   /* If we need to store user agents per IP, then we store them and retrieve
    * its numeric key.
    * It maintains two maps, one for key -> value, and another
@@ -1807,7 +1901,7 @@ process_log (GLogItem *logitem) {
     module = module_list[idx];
     if (!(parse = panel_lookup (module)))
       continue;
-    map_log (logitem, parse, module);
+    map_log (logitem, parse, module, comparison_stamp);
   }
 
   count_bw (numdate, logitem->resp_size);

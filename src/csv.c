@@ -48,6 +48,15 @@
 #include "ui.h"
 #include "util.h"
 
+/* ASCII bytes below space must be represented as visible text in CSV fields. */
+#define CSV_ASCII_PRINTABLE_MIN 0x20
+/* DEL is the remaining ASCII control byte. */
+#define CSV_ASCII_DELETE        0x7f
+/* UTF-8 C1 controls use C2 followed by their U+0080 through U+009F value. */
+#define CSV_UTF8_C1_LEAD        0xc2
+#define CSV_C1_MIN              0x80
+#define CSV_C1_MAX              0x9f
+
 struct tm now_tm;
 
 /* Panel output */
@@ -82,6 +91,7 @@ static const GPanel paneling[] = {
   {MIME_TYPE       , print_csv_data} ,
   {TLS_TYPE        , print_csv_data} ,
   {UTM_CAMPAIGNS   , print_csv_data} ,
+  {IP_VERSION      , print_csv_data} ,
 };
 /* *INDENT-ON* */
 
@@ -100,19 +110,39 @@ panel_lookup (GModule module) {
   return NULL;
 }
 
-/* Iterate over the string and escape CSV output. */
+/* Write CSV field content with escaped quotes, controls and invalid UTF-8. */
 static void
-escape_cvs_output (FILE *fp, char *s) {
-  while (*s) {
-    switch (*s) {
-    case '"':
-      fprintf (fp, "\"\"");
-      break;
-    default:
-      fputc (*s, fp);
-      break;
+escape_csv_output (FILE *fp, const char *s) {
+  const unsigned char *p = (const unsigned char *) s;
+  int len = 0, valid = 0;
+
+  for (; *p; p++) {
+    if (*p < CSV_ASCII_PRINTABLE_MIN || *p == CSV_ASCII_DELETE) {
+      fprintf (fp, "\\x%02x", (unsigned int) *p);
+      continue;
     }
-    s++;
+    if (*p == '"') {
+      fputs ("\"\"", fp);
+      continue;
+    }
+    if (*p >= 0x80) {
+      /* Escape invalid bytes individually so the file stays valid UTF-8
+       * and the original bytes remain readable. */
+      len = utf8_seq_len ((const char *) p, &valid);
+
+      if (!valid) {
+        fprintf (fp, "\\x%02x", (unsigned int) *p);
+        continue;
+      }
+      /* Some UTF-8 terminals interpret C1 controls as escape sequences. */
+      if (*p == CSV_UTF8_C1_LEAD && p[1] >= CSV_C1_MIN && p[1] <= CSV_C1_MAX)
+        fprintf (fp, "\\u%04x", (unsigned int) p[1]);
+      else
+        fwrite (p, 1, len, fp);
+      p += len - 1;
+      continue;
+    }
+    fputc (*p, fp);
   }
 }
 
@@ -152,7 +182,7 @@ print_csv_metric_block (FILE *fp, GMetrics *nmetrics) {
 
   /* data field */
   fprintf (fp, "\"");
-  escape_cvs_output (fp, nmetrics->data);
+  escape_csv_output (fp, nmetrics->data);
   fprintf (fp, "\"\r\n");
 }
 

@@ -29,12 +29,18 @@
  * SOFTWARE.
  */
 
+#define _LARGEFILE_SOURCE
+#define _LARGEFILE64_SOURCE
+#define _FILE_OFFSET_BITS 64
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
 
 #include "fileio.h"
+
+#include "xmalloc.h"
 
 #ifdef HAVE_ZLIB
 /* Check if a file is gzipped by examining its magic bytes */
@@ -94,6 +100,24 @@ gfile_open (const char *filename, const char *mode) {
   return fh;
 }
 
+/* Wrap an already open pipe so that it is read like a log file.
+ *
+ * On success, the new file handle, now owning the stream, is returned.
+ * Without a stream, NULL is returned. */
+GFileHandle *
+gfile_wrap (FILE *fp) {
+  GFileHandle *fh = NULL;
+
+  if (!fp)
+    return NULL;
+
+  fh = xcalloc (1, sizeof (GFileHandle));
+  fh->fp = fp;
+  fh->piped = 1;
+
+  return fh;
+}
+
 /* Close a file handle */
 void
 gfile_close (GFileHandle *fh) {
@@ -109,25 +133,161 @@ gfile_close (GFileHandle *fh) {
     fclose (fh->fp);
   }
 
+  free (fh->partial);
   free (fh);
 }
 
-/* Read a line from the file */
-char *
-gfile_gets (char *buf, int size, GFileHandle *fh) {
-  if (!fh || !buf || size <= 0)
-    return NULL;
+/* Check for file errors */
+int
+gfile_error (GFileHandle *fh) {
+  if (!fh)
+    return 1;
 
 #ifdef HAVE_ZLIB
   if (fh->is_gzipped && fh->gzfp) {
-    return gzgets (fh->gzfp, buf, size);
+    int errnum;
+    gzerror (fh->gzfp, &errnum);
+    return errnum != Z_OK && errnum != Z_STREAM_END;
   }
 #endif
 
   if (fh->fp)
-    return fgets (buf, size, fh->fp);
+    return ferror (fh->fp);
 
-  return NULL;
+  return 1;
+}
+
+/* Classify a stream read that returned no data.
+ *
+ * At the end of input, GFILE_READ_EOF is returned.
+ * Otherwise, the status matching the errno of the read is returned. */
+static GFileRead
+stream_read_status (GFileHandle *fh) {
+  /* A non-blocking stream keeps its error indicator once it has reported
+   * EAGAIN, so only the end-of-file indicator and the errno of this very read
+   * tell the outcomes apart. */
+  if (feof (fh->fp))
+    return GFILE_READ_EOF;
+
+  fh->read_errno = errno;
+  if (errno == EAGAIN || errno == EWOULDBLOCK)
+    return GFILE_READ_AGAIN;
+  if (errno == EINTR)
+    return GFILE_READ_INTR;
+
+  return GFILE_READ_ERROR;
+}
+
+/* Keep the start of a line for the next read to return ahead of its rest.
+ *
+ * A caller that gathers a long line out of several reads holds the earlier
+ * part of it, so its text goes in front of what is already kept. */
+void
+gfile_keep_partial (GFileHandle *fh, const char *text) {
+  size_t len = strlen (text), kept = fh->partial ? strlen (fh->partial) : 0;
+  char *joined = xmalloc (len + kept + 1);
+
+  memcpy (joined, text, len);
+  if (kept)
+    memcpy (joined + len, fh->partial, kept);
+  joined[len + kept] = '\0';
+
+  free (fh->partial);
+  fh->partial = joined;
+}
+
+/* Move the kept start of a line, or as much of it as fits, into buf.
+ *
+ * On success, the number of characters moved is returned.
+ * Without a kept start, 0 is returned. */
+static int
+take_partial (GFileHandle *fh, char *buf, int size) {
+  size_t kept = 0, take = 0;
+
+  if (!fh->partial)
+    return 0;
+
+  kept = strlen (fh->partial);
+  take = kept < (size_t) size - 1 ? kept : (size_t) size - 1;
+  memcpy (buf, fh->partial, take);
+
+  if (take < kept) {
+    memmove (fh->partial, fh->partial + take, kept - take + 1);
+    return take;
+  }
+
+  free (fh->partial);
+  fh->partial = NULL;
+
+  return take;
+}
+
+/* Read a line, or the piece of it that fits, from a pipe.
+ *
+ * A pipe can run dry halfway through a line. fgets() is free to discard what
+ * it had read by then, so the line is gathered here instead and its start is
+ * kept until the rest of it arrives.
+ *
+ * On success, GFILE_READ_OK is returned and buf holds the data read.
+ * On failure, the status describing why nothing was read is returned. */
+static GFileRead
+pipe_gets (char *buf, int size, GFileHandle *fh) {
+  GFileRead status = GFILE_READ_OK;
+  int c = 0, len = take_partial (fh, buf, size);
+
+  errno = 0;
+  flockfile (fh->fp);
+  while (len < size - 1 && (c = getc_unlocked (fh->fp)) != EOF) {
+    buf[len++] = (char) c;
+    if (c == '\n')
+      break;
+  }
+  /* classified before unlocking, while errno still belongs to the read */
+  if (c == EOF)
+    status = stream_read_status (fh);
+  funlockfile (fh->fp);
+  buf[len] = '\0';
+
+  /* whatever precedes the end of the input is its last line */
+  if (status == GFILE_READ_EOF && len)
+    return GFILE_READ_OK;
+
+  if ((status == GFILE_READ_AGAIN || status == GFILE_READ_INTR) && len)
+    gfile_keep_partial (fh, buf);
+
+  return status;
+}
+
+/* Read a line from the file and report why when there is none.
+ *
+ * On success, GFILE_READ_OK is returned and buf holds the data read.
+ * On failure, the status describing why nothing was read is returned. */
+GFileRead
+gfile_gets (char *buf, int size, GFileHandle *fh) {
+  if (!fh || !buf || size <= 0)
+    return GFILE_READ_ERROR;
+
+#ifdef HAVE_ZLIB
+  if (fh->is_gzipped && fh->gzfp) {
+    if (gzgets (fh->gzfp, buf, size))
+      return GFILE_READ_OK;
+    /* gzgets() comes back empty for a damaged archive as it does at its end */
+    return gfile_error (fh) ? GFILE_READ_ERROR : GFILE_READ_EOF;
+  }
+#endif
+
+  if (!fh->fp)
+    return GFILE_READ_ERROR;
+
+  if (fh->piped)
+    return pipe_gets (buf, size, fh);
+
+  /* the C library never clears errno, so a stale value would be misread */
+  errno = 0;
+  if (fgets (buf, size, fh->fp))
+    return GFILE_READ_OK;
+
+  return stream_read_status (fh);
 }
 
 /* Check if end of file is reached */
@@ -170,60 +330,64 @@ gfile_read (void *buf, size_t size, size_t count, GFileHandle *fh) {
   return 0;
 }
 
-/* Seek to a position in the file */
+/* Seek to a position in the file.
+ *
+ * On success, 0 is returned.
+ * On failure, non-zero is returned. */
 int
-gfile_seek (GFileHandle *fh, long offset, int whence) {
+gfile_seek (GFileHandle *fh, off_t offset, int whence) {
   if (!fh)
     return -1;
 
 #ifdef HAVE_ZLIB
-  if (fh->is_gzipped && fh->gzfp) {
-    /* gzseek returns the current offset, or -1 on error */
-    z_off_t result = gzseek (fh->gzfp, offset, whence);
-    return (result == -1) ? -1 : 0;
-  }
+  if (fh->is_gzipped && fh->gzfp)
+    return (gzseek (fh->gzfp, offset, whence) == -1) ? -1 : 0;
 #endif
 
   if (fh->fp)
-    return fseek (fh->fp, offset, whence);
+    return fseeko (fh->fp, offset, whence);
 
   return -1;
 }
 
-/* Get current position in file */
-long
+/* Get the current position in the file.
+ *
+ * On success, the current offset is returned.
+ * On failure, -1 is returned. */
+off_t
 gfile_tell (GFileHandle *fh) {
   if (!fh)
     return -1;
 
 #ifdef HAVE_ZLIB
   if (fh->is_gzipped && fh->gzfp) {
-    return (long) gztell (fh->gzfp);
+    return gztell (fh->gzfp);
   }
 #endif
 
   if (fh->fp)
-    return ftell (fh->fp);
+    return ftello (fh->fp);
 
   return -1;
 }
 
-/* Check for file errors */
-int
-gfile_error (GFileHandle *fh) {
-  if (!fh)
-    return 1;
-
+/* Describe the failure behind a GFILE_READ_ERROR.
+ *
+ * On success, a message describing the failed read is returned.
+ * Without a usable handle, a generic message is returned. */
+const char *
+gfile_strerror (GFileHandle *fh) {
 #ifdef HAVE_ZLIB
-  if (fh->is_gzipped && fh->gzfp) {
-    int errnum;
-    gzerror (fh->gzfp, &errnum);
-    return errnum != Z_OK && errnum != Z_STREAM_END;
-  }
+  int errnum = Z_OK;
 #endif
 
-  if (fh->fp)
-    return ferror (fh->fp);
+  if (!fh)
+    return "Invalid file handle";
 
-  return 1;
+#ifdef HAVE_ZLIB
+  if (fh->is_gzipped && fh->gzfp)
+    return gzerror (fh->gzfp, &errnum);
+#endif
+
+  return strerror (fh->read_errno);
 }

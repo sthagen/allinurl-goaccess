@@ -50,6 +50,7 @@
 #include <unistd.h>
 #include <libgen.h>
 #include <limits.h>
+#include <wchar.h>
 
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -62,6 +63,10 @@
 
 /* Maximum number of decimal digits in a uint64_t value. */
 #define UINT64_DECIMAL_DIGITS 20
+/* Group decimal counts in threes for terminal overview readability. */
+#define DECIMAL_DIGIT_GROUP 3
+/* A separator appears only between complete groups of decimal digits. */
+#define UINT64_GROUPED_DIGITS (UINT64_DECIMAL_DIGITS + (UINT64_DECIMAL_DIGITS - 1) / DECIMAL_DIGIT_GROUP)
 
 pthread_mutex_t tz_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -109,6 +114,68 @@ static const char *const codes[600] = {
   [561] = STATUS_CODE_561,
   [598] = STATUS_CODE_598, STATUS_CODE_599,
 };
+
+/* Decode one display character, treating invalid bytes as single cells.
+ *
+ * On success, the consumed byte count is returned and width is set.
+ * On invalid input, one byte is consumed and the conversion state is reset. */
+static size_t
+display_character (const char *str, size_t left, mbstate_t *state, int *width) {
+  wchar_t ch = 0;
+  size_t bytes = mbrtowc (&ch, str, left, state);
+
+  *width = 1;
+  if (bytes == (size_t) -1 || bytes == (size_t) -2 || !bytes) {
+    memset (state, 0, sizeof (*state));
+    return 1;
+  }
+
+  *width = MAX (wcwidth (ch), 0);
+  return bytes;
+}
+
+/* Measure the display cells occupied by a string in the current locale.
+ *
+ * On success, the display width is returned.
+ * For a null or empty string, zero is returned. */
+size_t
+str_cell_width (const char *str) {
+  mbstate_t state = { 0 };
+  size_t bytes = 0, left = str ? strlen (str) : 0, width = 0;
+  int cells = 0;
+
+  while (left) {
+    bytes = display_character (str, left, &state, &cells);
+    width += cells;
+    str += bytes;
+    left -= bytes;
+  }
+
+  return width;
+}
+
+/* Find the longest complete-character prefix fitting a display-cell limit.
+ *
+ * On success, the prefix length in bytes is returned.
+ * If no character fits or the string is null, zero is returned. */
+size_t
+str_cell_prefix (const char *str, size_t limit) {
+  mbstate_t state = { 0 };
+  size_t bytes = 0, left = str ? strlen (str) : 0, length = 0, width = 0;
+  int cells = 0;
+
+  while (left) {
+    bytes = display_character (str + length, left, &state, &cells);
+    if (width + cells > limit)
+      break;
+
+    width += cells;
+    length += bytes;
+    left -= bytes;
+  }
+
+  return length;
+}
 
 const char *
 basename_only (const char *path) {
@@ -163,6 +230,93 @@ xstrncpy (char *dest, const char *source, const size_t dest_size) {
   } else {
     dest[0] = '\0';
   }
+}
+
+/* Drop an incomplete UTF-8 sequence from the end of a NUL-terminated
+ * string.
+ *
+ * snprintf() truncates by bytes, so a multi-byte character that does not fit
+ * in a fixed-size buffer is cut in the middle, leaving a lead byte and
+ * possibly some continuation bytes at the end. The result is not valid UTF-8
+ * and is written as such to the JSON and HTML outputs. */
+void
+utf8_trim_partial (char *s) {
+  size_t len, i, need;
+  unsigned char c;
+
+  if (s == NULL || (len = strlen (s)) == 0)
+    return;
+
+  /* Walk back over continuation bytes (10xxxxxx) to the lead byte. */
+  i = len - 1;
+  while (i > 0 && len - i < 4 && ((unsigned char) s[i] & 0xC0) == 0x80)
+    i--;
+
+  c = (unsigned char) s[i];
+  if (c < 0x80)
+    return;
+
+  if (c >= 0xF0)
+    need = 4;
+  else if (c >= 0xE0)
+    need = 3;
+  else if (c >= 0xC0)
+    need = 2;
+  else
+    need = 1;
+
+  if (len - i < need)
+    s[i] = '\0';
+}
+
+/* Determine the length of the UTF-8 sequence at the start of s.
+ *
+ * Well-formed means as RFC 3629 defines it: no overlong forms, no
+ * surrogates, nothing above U+10FFFF. An ill-formed sequence is measured as
+ * its maximal subpart, the unit the Unicode Standard (section 3.9) replaces
+ * with a single U+FFFD. s must be NUL-terminated; no byte past the NUL is
+ * read.
+ *
+ * On a well-formed sequence, *valid is set to 1 and its length, 1 to 4, is
+ * returned. Otherwise, *valid is set to 0 and the length of the maximal
+ * subpart, 1 to 3, is returned. */
+int
+utf8_seq_len (const char *s, int *valid) {
+  const unsigned char *u = (const unsigned char *) s;
+  unsigned char lo = 0x80, hi = 0xBF;
+  int n, i;
+
+  *valid = 0;
+  if (u[0] < 0x80) {
+    *valid = 1;
+    return 1;
+  }
+  if (u[0] >= 0xC2 && u[0] <= 0xDF)
+    n = 2;
+  else if (u[0] >= 0xE0 && u[0] <= 0xEF) {
+    n = 3;
+    if (u[0] == 0xE0)
+      lo = 0xA0;                /* overlong */
+    else if (u[0] == 0xED)
+      hi = 0x9F;                /* surrogates */
+  } else if (u[0] >= 0xF0 && u[0] <= 0xF4) {
+    n = 4;
+    if (u[0] == 0xF0)
+      lo = 0x90;                /* overlong */
+    else if (u[0] == 0xF4)
+      hi = 0x8F;                /* above U+10FFFF */
+  } else
+    return 1;
+
+  /* Only the second byte has the narrower range set above. */
+  for (i = 1; i < n; i++) {
+    if (u[i] < lo || u[i] > hi)
+      return i;
+    lo = 0x80;
+    hi = 0xBF;
+  }
+  *valid = 1;
+  return n;
 }
 
 /* A random string generator. */
@@ -821,6 +975,33 @@ visitor_fingerprint (const char *host, uint32_t agent_hash) {
   return h ? h : UINT64_MAX;
 }
 
+/* Mask an IPv4/IPv6 address at one of the three supported privacy levels.
+ *
+ * On success, 1 is returned. On an invalid address, level or buffer, 0 is returned. */
+int
+mask_ip_address (const char *host, char *masked, size_t size, unsigned int level) {
+  /* Retained bytes for levels 1, 2 and 3: IPv4 /24,/16,/8; IPv6 /64,/48,/32. */
+  static const unsigned int keep4[] = { 3, 2, 1 }, keep6[] = { 8, 6, 4 };
+  struct in_addr addr4 = { 0 };
+  struct in6_addr addr6 = { 0 };
+  unsigned int keep = 0;
+
+  if (level == 0 || level > ARRAY_SIZE (keep4))
+    return 0;
+
+  if (inet_pton (AF_INET, host, &addr4) == 1) {
+    keep = keep4[level - 1];
+    memset ((uint8_t *) &addr4 + keep, 0, sizeof (addr4) - keep);
+    return inet_ntop (AF_INET, &addr4, masked, size) != NULL;
+  }
+  if (inet_pton (AF_INET6, host, &addr6) != 1)
+    return 0;
+
+  keep = keep6[level - 1];
+  memset (addr6.s6_addr + keep, 0, sizeof (addr6.s6_addr) - keep);
+  return inet_ntop (AF_INET6, &addr6, masked, size) != NULL;
+}
+
 /* Decode a uint64_t number into the original two uint32_t  */
 void
 u64decode (uint64_t n, uint32_t *x, uint32_t *y) {
@@ -873,6 +1054,32 @@ verify_status_code (int code) {
 int
 is_valid_http_status (int code) {
   return code >= 0 && code <= 599 && code_type[code / 100] != NULL && codes[code] != NULL;
+}
+
+/* Convert a string made only of decimal digits into an unsigned 64-bit
+ * integer.
+ *
+ * strtoull() alone also takes leading blanks and a sign, and silently turns
+ * a "-N" input into a huge positive value.
+ *
+ * On success, 0 is returned and the converted value is assigned.
+ * On an empty, signed, non-numeric or out-of-range string, 1 is returned. */
+int
+str_to_uint64 (const char *str, uint64_t *value) {
+  char *end = NULL;
+  unsigned long long parsed = 0;
+
+  if (!isdigit ((unsigned char) *str))
+    return 1;
+
+  errno = 0;
+  parsed = strtoull (str, &end, 10);
+  if (*end != '\0' || errno == ERANGE)
+    return 1;
+
+  *value = parsed;
+
+  return 0;
 }
 
 /* Checks if the given string is within the given array.
@@ -1009,6 +1216,26 @@ u642str (uint64_t d, int width) {
   return s;
 }
 
+/* Format a count with visible thousands separators.
+ *
+ * On success, an allocated decimal string is returned.
+ * On allocation failure, the process terminates. */
+char *
+u64_to_grouped_str (uint64_t count) {
+  char digits[UINT64_DECIMAL_DIGITS + 1] = { 0 }, grouped[UINT64_GROUPED_DIGITS + 1] = { 0 };
+  size_t i = 0, pos = 0, length = 0;
+
+  snprintf (digits, sizeof (digits), "%" PRIu64, count);
+  length = strlen (digits);
+  for (i = 0; i < length; i++) {
+    if (i && (length - i) % DECIMAL_DIGIT_GROUP == 0)
+      grouped[pos++] = ',';
+    grouped[pos++] = digits[i];
+  }
+
+  return xstrdup (grouped);
+}
+
 /* Format an unsigned fixed-point value using a power-of-ten scale.
  *
  * On success, the allocated decimal string is returned.
@@ -1087,6 +1314,7 @@ ptr2int (char *ptr) {
   char *sEnd = NULL;
   int value = -1;
 
+  errno = 0;
   value = strtol (ptr, &sEnd, 10);
   if (ptr == sEnd || *sEnd != '\0' || errno == ERANGE) {
     LOG_DEBUG (("Invalid parse of integer value from pointer. \n"));
@@ -1099,7 +1327,10 @@ ptr2int (char *ptr) {
 int
 str2int (const char *date) {
   char *sEnd = NULL;
-  int d = strtol (date, &sEnd, 10);
+  int d = 0;
+
+  errno = 0;
+  d = strtol (date, &sEnd, 10);
   if (date == sEnd || *sEnd != '\0' || errno == ERANGE)
     return -1;
   return d;

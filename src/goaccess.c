@@ -66,6 +66,7 @@
 #endif
 
 #include "browsers.h"
+#include "comparison.h"
 #include "csv.h"
 #include "error.h"
 #include "gdashboard.h"
@@ -113,10 +114,10 @@ static int main_win_height = 0;
 #define REQUEST_RATE_SAMPLE_SECONDS 1
 #define NANOSECONDS_PER_SECOND 1000000000L
 
-/* Private state for sampling requests observed while following live logs. */
+/* Parsing throughput and private state for sampling requests while following logs. */
 typedef struct GRequestRateTracker_ {
   struct timespec sampled_at;
-  uint64_t sampled_requests;
+  uint64_t sampled_requests, parsing_rate;
   _Atomic uint64_t request_rate;
   _Atomic int enabled;
 } GRequestRateTracker;
@@ -147,6 +148,7 @@ static GScroll gscroll = {
      {0, 0, 0, 0, 0, NULL, 0}, /* MIME_TYPE */
      {0, 0, 0, 0, 0, NULL, 0}, /* TLS_TYPE */
      {0, 0, 0, 0, 0, NULL, 0}, /* UTM_CAMPAIGNS */
+     {0, 0, 0, 0, 0, NULL, 0}, /* IP_VERSION */
   },
   0,         /* current module */
   0,         /* main dashboard scroll */
@@ -251,14 +253,15 @@ html_refresh_due (struct timespec *last_refresh) {
   return 1;
 }
 
-/* Take a thread-safe snapshot of the live summary metrics.
+/* Read cached parsing throughput and take a thread-safe snapshot of the live rate.
  *
- * On success, the current metrics are returned.
- * On failure, a disabled zero-valued snapshot is returned. */
+ * On success, the parsing and live metrics are returned.
+ * Without live sampling, its request rate and enabled flag are zero. */
 static GRealtimeStats
 get_realtime_stats (void) {
   GRealtimeStats realtime = { 0 };
 
+  realtime.parsing_rate = request_rate_tracker.parsing_rate;
   realtime.enabled = atomic_load_explicit (&request_rate_tracker.enabled, memory_order_acquire);
   if (realtime.enabled)
     realtime.request_rate = atomic_load_explicit (&request_rate_tracker.request_rate,
@@ -437,7 +440,6 @@ daemonize (void) {
     exit (EXIT_SUCCESS);
   }
 
-  umask (0);
   /* attempt to create our own process group */
   sid = setsid ();
   if (sid < 0) {
@@ -583,9 +585,6 @@ render_screens (uint32_t offset) {
   display_general (header_win, holder, &realtime);
   term_size (header_win, main_win, &main_win_height);
   wrefresh (header_win);
-
-  /* display active label based on current module */
-  update_active_module (header_win, gscroll.current);
 
   display_content (main_win, dash, &gscroll, holder);
 }
@@ -1051,9 +1050,9 @@ parse_tail_follow (GLog *glog, GFileHandle *fh) {
   glog->bytes = 0;
 
 #ifdef WITH_GETLINE
-  while ((buf = gfile_getline (fh)) != NULL) {
+  while (gfile_getline (fh, &buf) == GFILE_READ_OK) {
 #else
-  while (gfile_gets (buf, LINE_BUFFER, fh) != NULL) {
+  while (gfile_gets (buf, LINE_BUFFER, fh) == GFILE_READ_OK) {
 #endif
     pthread_mutex_lock (&gdns_thread.mutex);
     if ((parse_line (glog, buf, 0, &logitem)) == 0 && logitem != NULL)
@@ -1076,26 +1075,35 @@ parse_tail_follow (GLog *glog, GFileHandle *fh) {
   }
 }
 
+/* Reset the position and resume marker when the active file changes. */
+static void
+reset_log_position (GFileHandle *fh, GLog *glog) {
+  if (gfile_seek (fh, 0, SEEK_SET) != 0)
+    FATAL ("Unable to rewind the specified log file '%s'.", glog->props.filename);
+
+  glog->length = glog->bytes = 0;
+  glog->read = 0;
+  memset (&glog->lp, 0, sizeof (glog->lp));
+  glog->lp.size = glog->props.size;
+  set_initial_persisted_data (glog, fh, glog->props.filename);
+}
+
+/* Refresh file metadata and reset the position after rotation or truncation. */
 static void
 verify_inode (GFileHandle *fh, GLog *glog) {
   struct stat fdstat;
+  int reset = 0;
 
   if (stat (glog->props.filename, &fdstat) == -1)
     FATAL ("Unable to stat the specified log file '%s'. %s", glog->props.filename,
            strerror (errno));
 
-  glog->props.size = fdstat.st_size;
-
-  /* Either the log got smaller, probably was truncated so start reading from 0
-   * and reset snippet.
-   * If the log changed its inode, more likely the log was rotated, so we set
-   * the initial snippet for the new log for future iterations */
-  if (fdstat.st_ino != glog->props.inode || glog->snippet[0] == '\0' || 0 == glog->props.size) {
-    glog->length = glog->bytes = 0;
-    set_initial_persisted_data (glog, fh, glog->props.filename);
-  }
-
+  reset = fdstat.st_ino != glog->props.inode || (uint64_t) fdstat.st_size < glog->length ||
+    glog->snippet[0] == '\0';
+  glog->props.size = glog->lp.size = fdstat.st_size;
   glog->props.inode = fdstat.st_ino;
+  if (reset)
+    reset_log_position (fh, glog);
 }
 
 /* Check if a file is gzipped by examining magic bytes or extension
@@ -1138,25 +1146,12 @@ perform_tail_follow (GLog *glog) {
   uint64_t length = 0;
 
   if (glog->props.filename[0] == '-' && glog->props.filename[1] == '\0') {
-    /* For stdin pipe, we need to wrap the FILE* into a GFileHandle */
-    fh = calloc (1, sizeof (GFileHandle));
-    if (!fh)
-      return 0;
-    fh->fp = glog->pipe;
-#ifdef HAVE_ZLIB
-    fh->is_gzipped = 0;
-    fh->gzfp = NULL;
-#endif
-
-    parse_tail_follow (glog, fh);
+    parse_tail_follow (glog, glog->pipe);
 
     /* did we read something from the pipe? */
-    if (0 == glog->bytes) {
-      free (fh);
+    if (0 == glog->bytes)
       return 0;
-    }
     glog->length += glog->bytes;
-    free (fh);
     goto out;
   }
 
@@ -1191,7 +1186,7 @@ perform_tail_follow (GLog *glog) {
    * parse. If it's different, then it means the file may got truncated but grew
    * faster than the last iteration (odd, but possible), so we read from 0* */
   if (glog->snippet[0] != '\0' && buf[0] != '\0' && memcmp (glog->snippet, buf, len) != 0)
-    glog->length = glog->bytes = 0;
+    reset_log_position (fh, glog);
 
   if (!gfile_seek (fh, glog->length, SEEK_SET))
     parse_tail_follow (glog, fh);
@@ -1554,6 +1549,11 @@ get_keys (Logs *logs) {
       allocate_data ();
       render_screens (offset);
       break;
+    case 'w':
+    case 'W':
+      conf.compare_window = comparison_next_window (conf.compare_window, c == 'w' ? 1 : -1);
+      render_screens (offset);
+      break;
     case 'r':  /* toggle reverse bars */
     case 'R':
       {
@@ -1623,15 +1623,19 @@ get_keys (Logs *logs) {
   }
 }
 
-/* Store accumulated processing time
- * Note: As we store with time_t second resolution,
- * if elapsed time == 0, we will bump it to 1.
- */
+/* Store accumulated parsing time and capture throughput before live sampling starts. */
 static void
 set_accumulated_time (void) {
   time_t elapsed = end_proc - start_proc;
+  uint32_t seconds = 0;
+
+  /* Stored parsing time has one-second resolution, including subsecond imports. */
   elapsed = (!elapsed) ? !elapsed : elapsed;
   ht_inc_cnt_overall ("processing_time", elapsed);
+  seconds = ht_get_processing_time ();
+
+  /* Live arrivals must not inflate a rate whose parsing interval has already ended. */
+  request_rate_tracker.parsing_rate = seconds ? ht_get_processed () / seconds : 0;
 }
 
 /* Execute the following calls right before we start the main
@@ -1654,13 +1658,14 @@ init_processing (void) {
 static void
 standard_output (Logs *logs) {
   char *csv = NULL, *json = NULL, *html = NULL;
+  GRealtimeStats realtime = get_realtime_stats ();
 
   /* CSV */
   if (find_output_type (&csv, "csv", 1) == 0)
     output_csv (holder, csv);
   /* JSON */
   if (find_output_type (&json, "json", 1) == 0)
-    output_json (holder, json);
+    output_json (holder, json, &realtime);
   /* HTML */
   if (find_output_type (&html, "html", 1) == 0 || conf.output_format_idx == 0) {
     if (conf.real_time_html)
@@ -1845,11 +1850,13 @@ block_thread_signals (void) {
 }
 
 #ifdef HAVE_LIBMAXMINDDB
-/* Require an ASN-capable MMDB whenever ASN exclusions are configured. */
+/* Require an ASN-capable MMDB whenever ASN exclusions or inclusions are configured. */
 static void
 validate_asn_exclusions (void) {
   if (conf.exclude_asn_idx && !conf.has_geoasn)
     FATAL ("--exclude-asn requires an ASN GeoIP2 database supplied with --geoip-database.");
+  if (conf.include_asn_idx && !conf.has_geoasn)
+    FATAL ("--include-asn requires an ASN GeoIP2 database supplied with --geoip-database.");
 }
 #endif
 
@@ -1888,7 +1895,7 @@ initializer (void) {
 
   for (i = 0; i < logs->size; ++i)
     if (logs->glog[i].props.filename[0] == '-' && logs->glog[i].props.filename[1] == '\0')
-      logs->glog[i].pipe = pipe;
+      logs->glog[i].pipe = gfile_wrap (pipe);
 
   /* init parsing spinner */
   parsing_spinner = new_gspinner ();
@@ -1925,6 +1932,10 @@ generate_fifo_name (void) {
   return path;
 }
 
+/* Prepare the WebSocket FIFOs and optionally enter daemon mode.
+ *
+ * On success, 0 is returned.
+ * On an output FIFO open failure, 1 is returned; other setup failures exit. */
 static int
 spawn_ws (void) {
   gwswriter = new_gwswriter ();
@@ -1934,6 +1945,9 @@ spawn_ws (void) {
     conf.fifo_in = generate_fifo_name ();
   if (!conf.fifo_out)
     conf.fifo_out = generate_fifo_name ();
+
+  /* Check the input FIFO while startup errors are still visible. */
+  ws_setfifo (conf.fifo_in);
 
   /* open fifo for read */
   if ((gwsreader->fd = open_fifoout ()) == -1) {
@@ -2018,6 +2032,8 @@ main (int argc, char **argv) {
   logs = initializer ();
   if (conf.restore)
     preflight_persisted_data ();
+  else
+    init_anonymization (0, 0, 0);
 
   /* ignore outputting, process only */
   if (conf.process_and_exit) {

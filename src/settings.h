@@ -36,7 +36,7 @@
 #define MAX_LINE_CONF        4096
 #define MAX_EXTENSIONS        128
 #define MAX_GEOIP_DBS           3
-#define MAX_EXCLUDE_ASNS     1024 /* bound repeated ASN exclusion rules from configuration */
+#define MAX_ASN_RULES        1024 /* bound repeated ASN rules from configuration */
 #define MAX_IGNORE_IPS 1024 + 128
 #define MAX_IGNORE_REF         64
 #define MAX_CUSTOM_COLORS      64
@@ -108,7 +108,8 @@ typedef struct GConf_
   const char *enable_panels[TOTAL_MODULES];     /* array of panels to enable */
   const char *filenames[MAX_FILENAMES];         /* log files */
   const char *hide_referers[MAX_IGNORE_REF];    /* hide referrers from report */
-  uint32_t exclude_asns[MAX_EXCLUDE_ASNS];      /* sorted ASNs to exclude */
+  uint32_t exclude_asns[MAX_ASN_RULES];         /* sorted ASNs to exclude */
+  uint32_t include_asns[MAX_ASN_RULES];         /* sorted ASNs to include */
   const char *ignore_ips[MAX_IGNORE_IPS];       /* array of ips to ignore */
   const char *ignore_panels[TOTAL_MODULES];     /* array of panels to ignore */
   const char *ignore_referers[MAX_IGNORE_REF];  /* referrers to ignore */
@@ -154,7 +155,7 @@ typedef struct GConf_
   const char *ping_interval;        /* WebSocket ping interval in seconds */
   const char *unix_socket;          /* unix socket to bind to */
   const char *ws_auth_url;          /* URL to fetch the initial JWT */
-  const char *ws_auth_refresh_url;  /* URL to fetch the refreh JWT */
+  const char *ws_auth_refresh_url;  /* URL to fetch the refresh JWT */
   char *ws_auth_secret;             /* WebSocket AUTH */
   long ws_auth_expire;              /* WebSocket AUTH JWT expire in seconds */
   int ws_auth_verify_only;          /* WebSocket AUTH verify only */
@@ -205,6 +206,8 @@ typedef struct GConf_
   int skip_term_resolver;           /* no terminal resolver */
   int is_json_log_format;           /* is a json log format */
   uint32_t keep_last;               /* number of days to keep in storage */
+  int compare_window;               /* runtime selection, bounded by the startup limit */
+  int compare_max_window;           /* command-line history limit; zero disables tracking */
   uint32_t num_tests;               /* number of lines to test */
   uint64_t html_refresh;            /* refresh html report every X of seconds */
   uint64_t log_size;                /* log size override */
@@ -228,6 +231,7 @@ typedef struct GConf_
   int filenames_idx;                /* filenames index */
   int hide_referer_idx;             /* hide referrers index */
   int exclude_asn_idx;              /* excluded ASNs index */
+  int include_asn_idx;              /* included ASNs index */
   int ignore_ip_idx;                /* ignored ips index */
   int ignore_panel_idx;             /* ignored panels index */
   int ignore_referer_idx;           /* ignored referrers index */
